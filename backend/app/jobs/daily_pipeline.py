@@ -453,7 +453,7 @@ def run_now(
     forward_incremental = False
     backward_extension = False
 
-    if daily_days > prev_enriched_days and enriched_exists:
+    if enriched_exists:  # [fork-patch 2026-11-03] raw保留窗(271天)<enriched历史(4151天), count比较永远False→改用日期差集判断
         daily_dates = sorted(d.stem.split("=")[1] for d in daily_dir.glob("date=*"))
         enriched_dates = sorted(d.stem.split("=")[1] for d in enriched_dir.glob("date=*"))
         earliest_enriched = enriched_dates[0]
