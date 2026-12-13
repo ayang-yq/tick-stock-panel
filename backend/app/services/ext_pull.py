@@ -14,12 +14,20 @@ from typing import Any
 
 import httpx
 
+from app.extensions.contracts import (
+    BACKEND_EXTENSION_API_VERSION,
+    ExtCollectorContext,
+    ExtCollectorResult,
+)
 from app.market_time import CN_TZ, cn_now, cn_today
+from app.market_time import cn_today as _real_cn_today
 from app.services.ext_data import (
+    SCHEDULE_TIME_RE,
     ExtConfig,
     ExtConfigStore,
     PullConfig,
     rows_to_parquet,
+    run_ext_data_io,
 )
 
 logger = logging.getLogger(__name__)
@@ -61,7 +69,7 @@ def outbound_headers(user_headers: dict[str, str] | None = None) -> dict[str, st
     }
 
 
-def _in_time_window(start: str | None, end: str | None) -> bool:
+def _in_time_window(start: str | None, end: str | None, now: datetime | None = None) -> bool:
     """检查当前北京时间是否在每日时间窗口内。
 
     start/end 为 "HH:MM" 格式。两者都为 None 时不限制(返回 True)。
@@ -74,11 +82,52 @@ def _in_time_window(start: str | None, end: str | None) -> bool:
     """
     if not start or not end:
         return True
-    now = cn_now().strftime("%H:%M")
+    clock = (now or cn_now()).strftime("%H:%M")
     if start <= end:
-        return start <= now < end
+        return start <= clock < end
     # 跨午夜: 如 22:00-02:00
-    return now >= start or now < end
+    return clock >= start or clock < end
+
+
+def _schedule_signature(pull) -> tuple:
+    """调度形态签名: 任一项变化都需要重建任务, 让新节奏立即生效。
+
+    只包含影响"何时拉"的字段; url/字段映射等变化由任务内部每轮重读, 不必重建。
+    """
+    return (
+        pull.schedule_minutes,
+        pull.schedule_seconds,
+        pull.schedule_time,
+        pull.schedule_period,
+        pull.schedule_day,
+        pull.schedule_trading_only,
+        pull.time_window_start,
+        pull.time_window_end,
+        pull.full_pull_after,
+    )
+
+
+def _full_pull_due(pull: PullConfig, now: datetime | None = None) -> bool:
+    """已到全量兜底时刻且今天尚未尝试时，允许在窗口外补采一次。"""
+    if not getattr(pull, "since_param", None) or not getattr(pull, "full_pull_after", None):
+        return False
+    now = now or cn_now()
+    if now.strftime("%H:%M") < pull.full_pull_after:
+        return False
+    last_run = getattr(pull, "last_run", None)
+    if not last_run:
+        return True
+    try:
+        last_dt = datetime.fromisoformat(str(last_run))
+    except (TypeError, ValueError):
+        return True
+    if last_dt.tzinfo is None:
+        last_dt = last_dt.replace(tzinfo=UTC)
+    last_cn = last_dt.astimezone(CN_TZ)
+    return not (
+        last_cn.date() == now.date()
+        and last_cn.strftime("%H:%M") >= pull.full_pull_after
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +205,39 @@ def _with_date_param(url: str, date_param: str | None, day: date, date_format: s
         return url
     sep = "&" if "?" in url else "?"
     return f"{url}{sep}{date_param}={_format_date_value(day, date_format)}"
+
+
+def since_cursor(data_dir, config: ExtConfig, day: date) -> str | None:
+    """增量续传游标: 目标日本地分区 time_field 列的最大值 (字符串化)。
+
+    盘中多盘表 (配置 pull.since_param + time_field) 用它让源只返回新于本地的
+    盘次。缺口感知天然成立 —— 本地缺多少源补多少; 下列情况返回 None (不带
+    参数 = 整日全量), 全部是安全的回退方向:
+      - 未配置 since_param/time_field (PullConfig 构造时已归一联动)
+      - 本地无该日分区 (首拉/新交易日/分区被删修复)
+      - 分区缺 time_field 列 (schema 漂移) 或文件损坏、列为空
+    snapshot 模式无日期分区, 恒返回 None —— 增量仅对 timeseries 有意义。
+    """
+    pull = config.pull
+    if not pull or not pull.since_param or not pull.time_field or pull.fanout:
+        return None  # fanout 两级拉取 (目录→明细) 无整表游标语义
+    # 全量兜底: 过了 full_pull_after 的拉取不带游标, 整日重拉一次, 补齐盘中增量
+    # 可能漏掉的盘次 (TSP 盘中停机、数据源补采晚于最后一次增量等)。
+    if pull.full_pull_after and cn_now().strftime("%H:%M") >= pull.full_pull_after:
+        return None
+    part = _day_partition(Path(data_dir), config.id, day)
+    if not part.exists():
+        return None
+    import polars as pl
+
+    try:
+        col = pl.read_parquet(part, glob=False, columns=[pull.time_field])[pull.time_field]
+        value = col.max()
+    except Exception:  # noqa: BLE001 — 列缺失/文件损坏 → 全量, 不阻断拉取
+        return None
+    if value is None:
+        return None
+    return str(value).strip() or None
 
 
 # Hub 管理后台的会话 Cookie 名。它是有有效期的浏览器会话(默认 24h),
@@ -351,22 +433,27 @@ def _parse_rows_payload(config: ExtConfig, pull: PullConfig, data: Any) -> list[
     return _apply_field_map(rows, pull.field_map)
 
 
-async def fetch_rows_for_date(config: ExtConfig, target_date: date) -> list[dict]:
+async def fetch_rows_for_date(config: ExtConfig, target_date: date, data_dir=None) -> list[dict]:
     async with _pull_client_scope():
-        return await _fetch_rows_for_date(config, target_date)
+        return await _fetch_rows_for_date(config, target_date, data_dir)
 
 
-async def _fetch_rows_for_date(config: ExtConfig, target_date: date) -> list[dict]:
+async def _fetch_rows_for_date(config: ExtConfig, target_date: date, data_dir=None) -> list[dict]:
     """按日期请求外部 API 并解析为行 (不写盘)。空数据返回 []。
 
     与 fetch_and_ingest 共用同一解析链 (response_path/字段映射/关联字段校验),
     历史回补与当日拉取不产生第二套口径。
     配置了 pull.page_param 时按页循环拉取 (仅 GET), 空页/短页/达 max_pages 停。
     配置了 pull.fanout 时走两级拉取 (目录 → 逐条目明细), 见 ext_fanout。
+    传入 data_dir 且配置了 pull.since_param 时带增量游标 (?since=本地最大盘次);
+    历史回补不传 data_dir → 恒全量 (回补只拉缺失分区, 游标无意义)。
     """
     pull = config.pull
     if not pull or not pull.url:
         raise ValueError("拉取未配置或 URL 为空")
+
+    cursor = since_cursor(data_dir, config, target_date) if data_dir is not None else None
+    since_extra: dict[str, str] | None = {pull.since_param: cursor} if cursor else None
 
     if pull.fanout:
         from app.services.ext_fanout import fetch_fanout_rows
@@ -376,7 +463,8 @@ async def _fetch_rows_for_date(config: ExtConfig, target_date: date) -> list[dic
         collected: list[dict] = []
         page = pull.page_start
         for _ in range(pull.max_pages):
-            extra: dict[str, str] = {pull.page_param: str(page)}
+            # since 是结果集过滤器, 与页码参数一起每页携带
+            extra: dict[str, str] = {**(since_extra or {}), pull.page_param: str(page)}
             if pull.page_size_param and pull.page_size > 0:
                 extra[pull.page_size_param] = str(pull.page_size)
             data = await _request_json(pull, config.id, day=target_date, extra_params=extra)
@@ -395,7 +483,7 @@ async def _fetch_rows_for_date(config: ExtConfig, target_date: date) -> list[dic
             )
         rows = collected
     else:
-        data = await _request_json(pull, config.id, day=target_date)
+        data = await _request_json(pull, config.id, day=target_date, extra_params=since_extra)
         rows = _parse_rows_payload(config, pull, data)
 
     # 校验可关联标的的字段：直接 symbol/code，或配置里声明的映射源列。
@@ -416,30 +504,197 @@ async def _fetch_rows_for_date(config: ExtConfig, target_date: date) -> list[dic
     return rows
 
 
+class PullOutcome(tuple):
+    """2-tuple ``(rows, date_str)`` carrying optional collector status metadata.
+
+    Keeps full backwards compatibility with callers unpacking ``n, d = await fetch_and_ingest(...)``.
+    """
+
+    status: str
+    message: str
+    partial_errors: tuple[str, ...]
+
+    def __new__(
+        cls,
+        rows: int,
+        date_str: str,
+        *,
+        status: str = "success",
+        message: str = "",
+        partial_errors: tuple[str, ...] = (),
+    ):
+        obj = super().__new__(cls, (rows, date_str))
+        obj.status = status
+        obj.message = message
+        obj.partial_errors = tuple(partial_errors)
+        return obj
+
+
+async def run_collector(
+    config: ExtConfig,
+    target_date: date,
+    data_dir,
+    *,
+    app_state=None,
+    is_test: bool = False,
+) -> ExtCollectorResult:
+    """Invoke a registered ``ExtCollector`` inside a worker thread with timeout."""
+    pull = config.pull
+    if not pull or not pull.collector:
+        raise ValueError("未配置扩展采集器")
+    state = app_state if app_state is not None else pull_scheduler._app_state
+    registry = getattr(state, "extension_registry", None)
+    if registry is None:
+        raise RuntimeError(f"扩展注册表未就绪，无法解析采集器 '{pull.collector}'")
+    registered = registry.get_ext_collector(pull.collector)
+    if registered is None:
+        raise ValueError(f"未找到已注册的扩展采集器 '{pull.collector}'")
+    from app.extensions.market_access import CoreMarketAccess
+
+    repo = getattr(state, "repo", None)
+    ctx = ExtCollectorContext(
+        api_version=BACKEND_EXTENSION_API_VERSION,
+        data_dir=Path(data_dir),
+        target_date=target_date,
+        config_id=config.id,
+        repository=repo,
+        is_test=is_test,
+        params=dict(pull.collector_params or {}),
+        market=CoreMarketAccess(Path(data_dir), repo),
+    )
+    timeout = pull.timeout_seconds or 30
+    result = await asyncio.wait_for(
+        asyncio.to_thread(registered.implementation.collect, ctx),
+        timeout=timeout,
+    )
+    if not isinstance(result, ExtCollectorResult):
+        raise TypeError(
+            f"采集器 '{pull.collector}' 返回类型错误: 期望 ExtCollectorResult, 实际 {type(result).__name__}"
+        )
+    return result
+
+
 async def fetch_and_ingest(
     config: ExtConfig,
     data_dir,
     target_date: date | None = None,
     *,
     keep_strategy_cache: bool = False,
-) -> tuple[int, str]:
-    """执行一次拉取: 请求外部 API → 解析响应 → 写入 Parquet。
+    app_state=None,
+) -> PullOutcome:
+    """执行一次拉取: 请求外部 API 或运行扩展采集器 → 写入 Parquet。
 
     target_date 默认当日; 历史回补传入目标日期 (写入对应分区)。
     keep_strategy_cache=True 由定时拉取循环传入: 例行刷新不清策略结果缓存。
     Returns:
-        (rows_written, date_str)
+        PullOutcome(rows_written, date_str, status=..., message=..., partial_errors=...)
     """
     # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
     day = target_date or cn_today()
-    rows = await fetch_rows_for_date(config, day)
+    pull = getattr(config, "pull", None)
+    if pull is not None and getattr(pull, "collector", None):
+        result = await run_collector(
+            config, day, data_dir, app_state=app_state, is_test=False,
+        )
+        if result.skipped_reason:
+            return PullOutcome(
+                0,
+                day.isoformat(),
+                status="skipped",
+                message=result.skipped_reason,
+            )
+        rows = list(result.rows)
+        if not rows and not result.allow_empty:
+            raise ValueError(result.message or "采集到的行数为 0")
+        n = await run_ext_data_io(
+            rows_to_parquet,
+            rows,
+            config,
+            data_dir,
+            snapshot_date=day,
+            keep_strategy_cache=keep_strategy_cache,
+            allow_empty=result.allow_empty,
+            replace_partition=result.replace_partition,
+        )
+        if result.partial_errors:
+            err_summary = "; ".join(result.partial_errors[:3])
+            base_msg = result.message or f"{n} rows @ {day.isoformat()}"
+            return PullOutcome(
+                n,
+                day.isoformat(),
+                status="partial",
+                message=f"{base_msg} | 部分失败: {err_summary}",
+                partial_errors=result.partial_errors,
+            )
+        return PullOutcome(
+            n,
+            day.isoformat(),
+            status="success",
+            message=result.message or f"{n} rows @ {day.isoformat()}",
+        )
+
+    rows = await fetch_rows_for_date(config, day, data_dir)
     if not rows:
         raise ValueError("提取到的行数为 0")
-    n = rows_to_parquet(
-        rows, config, data_dir, snapshot_date=day,
+    n = await run_ext_data_io(
+        rows_to_parquet, rows, config, data_dir, snapshot_date=day,
         keep_strategy_cache=keep_strategy_cache,
     )
-    return n, day.isoformat()
+    return PullOutcome(n, day.isoformat(), status="success", message=f"{n} rows @ {day.isoformat()}")
+
+
+async def execute_and_record_pull(
+    config: ExtConfig,
+    data_dir,
+    *,
+    store: ExtConfigStore | None = None,
+    keep_strategy_cache: bool = False,
+    app_state=None,
+    refresh_views=None,
+) -> PullOutcome:
+    """统一执行拉取、跟踪 running 状态并写回 last_run/last_status/last_message/last_rows。
+
+    PullScheduler 与 POST /api/ext-data/{id}/pull/run 共用此入口，避免双份状态写回逻辑。
+    """
+    target_store = store or ExtConfigStore(data_dir)
+    pull_scheduler._running_ids.add(config.id)
+    try:
+        kwargs: dict[str, Any] = {"keep_strategy_cache": keep_strategy_cache}
+        if app_state is not None:
+            kwargs["app_state"] = app_state
+        raw = await fetch_and_ingest(config, data_dir, **kwargs)
+        n, d = raw
+        status = getattr(raw, "status", "success")
+        message = getattr(raw, "message", "") or f"{n} rows @ {d}"
+        partial_errors = getattr(raw, "partial_errors", ())
+        outcome = PullOutcome(
+            n, d, status=status, message=message, partial_errors=partial_errors,
+        )
+        if refresh_views is not None and status != "skipped":
+            await run_ext_data_io(refresh_views)
+        updated = await run_ext_data_io(target_store.get, config.id)
+        if updated and updated.pull:
+            updated.pull.last_run = datetime.now(UTC).isoformat()
+            updated.pull.last_status = status
+            updated.pull.last_message = message[:200]
+            if status != "skipped":
+                updated.pull.last_rows = n
+            await run_ext_data_io(
+                target_store.upsert, updated, keep_strategy_cache=keep_strategy_cache,
+            )
+        return outcome
+    except Exception as e:
+        failed = await run_ext_data_io(target_store.get, config.id)
+        if failed and failed.pull:
+            failed.pull.last_run = datetime.now(UTC).isoformat()
+            failed.pull.last_status = "error"
+            failed.pull.last_message = str(e)[:200]
+            await run_ext_data_io(
+                target_store.upsert, failed, keep_strategy_cache=keep_strategy_cache,
+            )
+        raise
+    finally:
+        pull_scheduler._running_ids.discard(config.id)
 
 
 MAX_BACKFILL_DAYS = 120  # 单次回补上限: 同步端点, 控制请求时长
@@ -495,7 +750,7 @@ async def _backfill_history(
 
     from app.services.dragon_tiger import _local_trading_days
 
-    days = [d for d in _local_trading_days(data_dir) if start <= d <= end]
+    days = [d for d in await run_ext_data_io(_local_trading_days, data_dir) if start <= d <= end]
     if not days:
         raise ValueError("范围内无本地交易日 (需先同步日K以确定交易日历)")
 
@@ -514,7 +769,7 @@ async def _backfill_history(
             if not rows:
                 empty += 1  # 该日无数据 (服务端未归档), 不是错误
             else:
-                rows_written += rows_to_parquet(rows, config, data_dir, snapshot_date=d)
+                rows_written += await run_ext_data_io(rows_to_parquet, rows, config, data_dir, snapshot_date=d)
                 fetched += 1
         except httpx.HTTPStatusError as e:
             if _status_code(e) == 404:
@@ -539,7 +794,7 @@ async def _backfill_history(
                     if not rows:
                         empty += 1
                     else:
-                        rows_written += rows_to_parquet(rows, config, data_dir, snapshot_date=d)
+                        rows_written += await run_ext_data_io(rows_to_parquet, rows, config, data_dir, snapshot_date=d)
                         fetched += 1
                 except Exception as e2:
                     if _status_code(e2) == 404:  # 退避重试后无该日快照 → 同样视为无数据
@@ -569,10 +824,46 @@ async def _backfill_history(
 # 才生效, 分片轮询让变更在一分钟内被外层重读
 _DAILY_POLL_SECONDS = 60
 
+# 间隔制下限 (秒): 秒级拉取的边界, 防手改 config.json 写过小值打爆接口。
+# 同一配置的拉取循环串行执行 (拉完才睡), 下限只约束频率不涉及并发
+_MIN_INTERVAL_S = 10
+
+
+def _interval_seconds(pull: PullConfig) -> float:
+    """间隔制有效间隔 (秒): schedule_seconds 优先 (秒级), 回退 schedule_minutes*60。"""
+    return max(pull.schedule_seconds or pull.schedule_minutes * 60, _MIN_INTERVAL_S)
+
 
 def _today_target(now: datetime, hhmm: str) -> datetime:
     """北京时间 now 当天的固定时刻 (保持 now 的时区信息)。"""
     return now.replace(hour=int(hhmm[:2]), minute=int(hhmm[3:5]), second=0, microsecond=0)
+
+
+def _next_interval_window(now: datetime, pull: PullConfig) -> datetime | None:
+    """窗口外优先等到最近的采集窗口或全量兜底时刻。"""
+    start, end = pull.time_window_start, pull.time_window_end
+    clocks = []
+    if (start and end and start != end and SCHEDULE_TIME_RE.fullmatch(start)
+            and SCHEDULE_TIME_RE.fullmatch(end)):
+        clocks.append(start)
+    if pull.full_pull_after:
+        clocks.append(pull.full_pull_after)
+
+    targets = []
+    for hhmm in clocks:
+        target = _today_target(now, hhmm)
+        if target <= now:
+            target += timedelta(days=1)
+        while pull.schedule_trading_only and target.weekday() >= 5:
+            target += timedelta(days=1)
+        targets.append(target)
+    return min(targets, default=None)
+
+
+def _can_run_interval_pull(now: datetime, pull: PullConfig) -> bool:
+    if _in_time_window(pull.time_window_start, pull.time_window_end, now):
+        return True
+    return (not pull.schedule_trading_only or now.weekday() < 5) and _full_pull_due(pull, now)
 
 
 def _ran_at_or_after(pull: PullConfig, target: datetime) -> bool:
@@ -629,6 +920,28 @@ def _next_scheduled_target(now: datetime, hhmm: str, pull: PullConfig) -> dateti
     return tgt + timedelta(days=1)
 
 
+def _is_trading_day(now: datetime) -> bool | None:
+    """判定 now 所在北京日期是否交易日 (同步阻塞探测, 须经 to_thread 调用)。
+
+    周末零成本直判 False; 非真实当日 (例如单元测试假时钟) 返回 None 以免
+    实时探针误判历史测试日期; 生产运行时走 trading_day.is_trading_day()。
+    """
+    if now.weekday() >= 5:
+        return False
+    if now.date() != _real_cn_today():
+        return None
+    from app.services import trading_day
+
+    return trading_day.is_trading_day(now)
+
+
+def _window_end_target(now: datetime, hhmm_end: str | None) -> datetime | None:
+    """固定时刻模式的可选截止时刻: 配置了合法 HH:MM 时超过该时刻当日不再补拉。"""
+    if isinstance(hhmm_end, str) and SCHEDULE_TIME_RE.match(hhmm_end):
+        return _today_target(now, hhmm_end)
+    return None
+
+
 class PullScheduler:
     """后台调度器：为每个启用了 pull 的 ExtConfig 维护定时任务。
 
@@ -641,8 +954,21 @@ class PullScheduler:
     """
     def __init__(self) -> None:
         self._tasks: dict[str, asyncio.Task] = {}
+        # 每个任务的调度签名: 间隔/固定时刻/窗口等变化时重建任务 (否则旧任务
+        # 会睡在旧的分片里, 用户改完间隔要等一个周期才生效)。
+        self._task_signatures: dict[str, tuple] = {}
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._app_state = None
+        self._running_ids: set[str] = set()
+
+    def set_app_state(self, app_state) -> None:
+        """注入 app.state，供扩展采集器访问 registry 与只读 repository。"""
+        self._app_state = app_state
+
+    def is_running(self, config_id: str) -> bool:
+        """当前配置是否正处于采集中（内存态，重启自动归零）。"""
+        return config_id in self._running_ids
 
     def start(self, data_dir) -> None:
         """启动调度（在 lifespan startup 调用，主事件循环内）。"""
@@ -673,6 +999,7 @@ class PullScheduler:
         for task in self._tasks.values():
             task.cancel()
         self._tasks.clear()
+        self._running_ids.clear()
         logger.info("PullScheduler stopped")
 
     def refresh(self, data_dir) -> None:
@@ -685,7 +1012,7 @@ class PullScheduler:
         enabled_configs: list[ExtConfig] = []
 
         for config in configs:
-            if not config.pull or not config.pull.enabled or not config.pull.url:
+            if not config.pull or not config.pull.enabled or not config.pull.is_configured():
                 continue
             active_ids.add(config.id)
             enabled_configs.append(config)
@@ -696,42 +1023,55 @@ class PullScheduler:
         # 此处只携带与 _tasks 无关的 config 数据跨线程。
         def _apply() -> None:
             for config in enabled_configs:
+                sig = _schedule_signature(config.pull)
                 if config.id not in self._tasks:
                     self._tasks[config.id] = self._loop.create_task(
                         self._run_loop(config)
                     )
+                    self._task_signatures[config.id] = sig
                     logger.info(
                         "PullScheduler: scheduled %s (every %d min)",
                         config.id, config.pull.schedule_minutes,
                     )
+                elif self._task_signatures.get(config.id) != sig:
+                    # 已存在的任务在长睡眠里靠 _sleep_interval_reloading 每分钟
+                    # 重读配置来自愈; 但用户从"每天一次"改成"每 15 秒"这类大跨度
+                    # 调整时, 旧任务正睡在 86400s 的分片里, 要等满 60s 才会察觉,
+                    # 且 schedule_seconds 从 None 变为有值属于"换调度形态"。这里
+                    # 记录配置签名, 变化时取消旧任务重建, 让改动立即生效。
+                    task = self._tasks.pop(config.id)
+                    task.cancel()
+                    self._tasks[config.id] = self._loop.create_task(
+                        self._run_loop(config)
+                    )
+                    self._task_signatures[config.id] = sig
+                    logger.info(
+                        "PullScheduler: rescheduled %s (调度形态变化)",
+                        config.id,
+                    )
             for cid in [c for c in self._tasks if c not in active_ids]:
                 task = self._tasks.pop(cid)
                 task.cancel()
+                self._task_signatures.pop(cid, None)
                 logger.info("PullScheduler: removed %s", cid)
 
         self._submit(_apply)
 
     async def _execute_pull(self, fresh: ExtConfig, store: ExtConfigStore) -> None:
-        """执行一次拉取并把成功/失败状态写回配置 (间隔制与固定时刻制共用)。"""
+        """执行一次拉取并把成功/部分/跳过/失败状态写回配置 (间隔制与固定时刻制共用)。"""
         try:
             # 例行定时刷新: 不清策略结果缓存 (见 invalidate_ext_caches),
             # 否则策略页每轮拉取后整页空白, 直到下次全量重算完成。
-            n, d = await fetch_and_ingest(
-                fresh, self._data_dir, keep_strategy_cache=True
+            outcome = await execute_and_record_pull(
+                fresh,
+                self._data_dir,
+                store=store,
+                keep_strategy_cache=True,
+                app_state=self._app_state,
             )
-            fresh.pull.last_run = datetime.now(timezone.utc).isoformat()
-            fresh.pull.last_status = "success"
-            fresh.pull.last_message = f"{n} rows @ {d}"
-            fresh.pull.last_rows = n
-            store.upsert(fresh, keep_strategy_cache=True)
-            logger.info("PullScheduler: %s success, %d rows", fresh.id, n)
-        except Exception as e:
-            fresh2 = store.get(fresh.id)
-            if fresh2 and fresh2.pull:
-                fresh2.pull.last_run = datetime.now(timezone.utc).isoformat()
-                fresh2.pull.last_status = "error"
-                fresh2.pull.last_message = str(e)[:200]
-                store.upsert(fresh2, keep_strategy_cache=True)
+            n, _d = outcome
+            logger.info("PullScheduler: %s %s, %d rows", fresh.id, outcome.status, n)
+        except Exception as e:  # noqa: BLE001
             logger.warning("PullScheduler: %s error: %s", fresh.id, e)
 
     async def _run_daily_at(self, config_id: str, store: ExtConfigStore, hhmm: str) -> None:
@@ -740,13 +1080,13 @@ class PullScheduler:
         间隔制 (schedule_minutes) 锁相在启用时刻 —— 表达不了「每天 09:30 拉一次」;
         这里按墙钟对齐: 今天是计划日且当前时刻已过当日目标、上次执行早于它
         (重启安全) 就拉, 否则分片睡到下一个计划日的目标时刻。启用即对齐: 若
-        启用时已过当日时刻、当日是计划日且未拉过, 立即补拉一次 (与间隔制
-        「启用即拉取」同语义, 拉取本身幂等)。周期/交易日中途修改在一分钟内
-        被下轮 fresh 重读生效。本模式忽略时间窗口与调度间隔 (固定时刻本身
-        就是完整日程)。
+        启用时已过当日时刻、当日是计划日且未拉过, 立即补拉一次 (配置了
+        time_window_end 时仅在 [schedule_time, time_window_end) 窗口内触发，
+        过窗则跳过当日不补录)。周期/交易日中途修改在一分钟内被下轮 fresh
+        重读生效。
         """
         while self._running:
-            fresh = store.get(config_id)
+            fresh = await run_ext_data_io(store.get, config_id)
             if (
                 not fresh or not fresh.pull or not fresh.pull.enabled
                 or fresh.pull.schedule_time != hhmm
@@ -754,19 +1094,30 @@ class PullScheduler:
                 return  # 停用 / 改时刻 / 切回间隔制 → 外层循环重读
             now = cn_now()
             target = _today_target(now, hhmm)
+            end_dt = _window_end_target(now, fresh.pull.time_window_end)
+            in_window = now >= target and (end_dt is None or now < end_dt)
             if (
                 _is_scheduled_day(now, fresh.pull)
-                and now >= target and not _ran_at_or_after(fresh.pull, target)
+                and in_window and not _ran_at_or_after(fresh.pull, target)
             ):
+                if fresh.pull.schedule_trading_only:
+                    is_td = await asyncio.to_thread(_is_trading_day, now)
+                    if is_td is False:
+                        fresh.pull.last_run = datetime.now(UTC).isoformat()
+                        fresh.pull.last_status = "skipped"
+                        fresh.pull.last_message = "非交易日，已跳过"
+                        await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                        logger.info("PullScheduler: %s skipped (non-trading day)", config_id)
+                        continue
                 await self._execute_pull(fresh, store)
                 continue
             nxt = _next_scheduled_target(now, hhmm, fresh.pull)
             # 预告下次运行时间 (UTC ISO, 与间隔制同口径), 供前端展示
             nxt_iso = nxt.astimezone(UTC).isoformat()
-            latest = store.get(config_id)
+            latest = await run_ext_data_io(store.get, config_id)
             if latest and latest.pull and latest.pull.next_run != nxt_iso:
                 latest.pull.next_run = nxt_iso
-                store.upsert(latest, keep_strategy_cache=True)
+                await run_ext_data_io(store.upsert, latest, keep_strategy_cache=True)
             await asyncio.sleep(
                 min(_DAILY_POLL_SECONDS, max((nxt - now).total_seconds(), 1.0))
             )
@@ -785,10 +1136,10 @@ class PullScheduler:
             chunk = min(_DAILY_POLL_SECONDS, remaining)
             await asyncio.sleep(chunk)
             remaining -= chunk
-            fresh = store.get(config_id)
+            fresh = await run_ext_data_io(store.get, config_id)
             if not fresh or not fresh.pull or not fresh.pull.enabled:
                 return
-            if fresh.pull.schedule_time or max(fresh.pull.schedule_minutes * 60, 60) != interval:
+            if fresh.pull.schedule_time or _interval_seconds(fresh.pull) != interval:
                 return  # 调度形态或间隔变了 → 回外层重读并重新安排
 
     async def _run_loop(self, config: ExtConfig) -> None:
@@ -803,7 +1154,7 @@ class PullScheduler:
             while self._running:
                 # 每轮重读最新配置 — 用户可能修改了 url / interval / enabled
                 store = ExtConfigStore(self._data_dir)
-                fresh = store.get(config.id)
+                fresh = await run_ext_data_io(store.get, config.id)
                 if not fresh or not fresh.pull or not fresh.pull.enabled:
                     break
                 pull = fresh.pull
@@ -812,34 +1163,52 @@ class PullScheduler:
                     await self._run_daily_at(config.id, store, pull.schedule_time)
                     continue
 
-                # 时间窗口检查: 不在窗口内则跳过本次拉取
-                if not _in_time_window(pull.time_window_start, pull.time_window_end):
-                    fresh.pull.last_run = datetime.now(timezone.utc).isoformat()
-                    fresh.pull.last_status = "skipped"
-                    fresh.pull.last_message = "不在拉取时间窗口内"
-                    store.upsert(fresh, keep_strategy_cache=True)
-                    logger.info("PullScheduler: %s skipped (outside time window)", config.id)
-                    interval = max(pull.schedule_minutes * 60, 60)
-                    await self._sleep_interval_reloading(config.id, store, interval)
+                now = cn_now()
+                if not _can_run_interval_pull(now, pull):
+                    target = _next_interval_window(now, pull)
+                    next_run = target.astimezone(UTC).isoformat() if target is not None else None
+                    if pull.next_run != next_run:
+                        pull.next_run = next_run
+                        await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                    wait = (target - cn_now()).total_seconds() if target is not None else _DAILY_POLL_SECONDS
+                    await asyncio.sleep(min(_DAILY_POLL_SECONDS, max(wait, 0)))
                     continue
+
+                # 仅交易日检查 (间隔制同样生效，便于 09:15-09:25 高频多盘采集跳过休市日)
+                if pull.schedule_trading_only:
+                    is_td = await asyncio.to_thread(_is_trading_day, now)
+                    if is_td is False:
+                        if (
+                            fresh.pull.last_status != "skipped"
+                            or fresh.pull.last_message != "非交易日，已跳过"
+                        ):
+                            fresh.pull.last_run = datetime.now(UTC).isoformat()
+                            fresh.pull.last_status = "skipped"
+                            fresh.pull.last_message = "非交易日，已跳过"
+                            await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                            logger.info("PullScheduler: %s skipped (non-trading day)", config.id)
+                        interval = _interval_seconds(pull)
+                        await self._sleep_interval_reloading(config.id, store, interval)
+                        continue
+                    checked_at = cn_now()
+                    if checked_at.date() != now.date() or not _can_run_interval_pull(checked_at, pull):
+                        continue
 
                 # 先执行一次 (启用即拉取, 让用户立刻看到生效)
                 await self._execute_pull(fresh, store)
 
-                # 间隔取自最新配置 (每次重新读取, 修复改间隔不生效)
-                interval = max(pull.schedule_minutes * 60, 60)  # 至少 60s
-                # 预告下次运行时间, 供前端展示
-                next_dt = datetime.now(UTC).timestamp() + interval
-                latest = store.get(config.id)
-                if latest and latest.pull:
-                    latest.pull.next_run = datetime.fromtimestamp(
-                        next_dt, tz=UTC
-                    ).isoformat()
-                    store.upsert(latest, keep_strategy_cache=True)
+                latest = await run_ext_data_io(store.get, config.id)
+                if not latest or not latest.pull or not latest.pull.enabled:
+                    break
+                now = cn_now()
+                pull = latest.pull
+                if pull.schedule_time or not _can_run_interval_pull(now, pull):
+                    continue
+                interval = _interval_seconds(pull)
+                pull.next_run = (now + timedelta(seconds=interval)).astimezone(UTC).isoformat()
+                await run_ext_data_io(store.upsert, latest, keep_strategy_cache=True)
 
                 await self._sleep_interval_reloading(config.id, store, interval)
-                if not self._running:
-                    break
         except asyncio.CancelledError:
             pass
 

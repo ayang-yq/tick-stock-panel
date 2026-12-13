@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import {
   createChart,
+  CandlestickSeries,
+  HistogramSeries,
   CrosshairMode,
   type IChartApi,
   type ISeriesApi,
@@ -8,6 +10,7 @@ import {
   type HistogramData,
 } from 'lightweight-charts'
 import { useChartTheme } from '@/lib/theme'
+import { isCandleBullish, isFlatBearishCandle } from '@/lib/chart-types'
 
 export interface OHLC {
   date: string
@@ -66,8 +69,8 @@ export function CandlestickChart({ data, height = 480 }: Props) {
       width: el.clientWidth,
       height,
       layout: {
-        // 关闭 TV 角标 (licence 归属改由 README 技术栈外链承担)
-        attributionLogo: false,
+        // 保留 TradingView 归属链接。
+        attributionLogo: true,
         background: { color: THEME.background },
         textColor: ctRef.current.text,
         fontFamily: 'JetBrains Mono, monospace',
@@ -91,7 +94,7 @@ export function CandlestickChart({ data, height = 480 }: Props) {
     })
 
     // Candlestick — occupies top 80% via default price scale
-    const candle = chart.addCandlestickSeries({
+    const candle = chart.addSeries(CandlestickSeries, {
       upColor: THEME.bull,
       downColor: THEME.bear,
       borderUpColor: THEME.bull,
@@ -103,7 +106,7 @@ export function CandlestickChart({ data, height = 480 }: Props) {
     })
 
     // Volume — separate price scale, squeezed to bottom 20%
-    const volume = chart.addHistogramSeries({
+    const volume = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: 'volume',
       lastValueVisible: false,
@@ -135,20 +138,23 @@ export function CandlestickChart({ data, height = 480 }: Props) {
     if (!chartRef.current || !candleRef.current || !volRef.current || data.length === 0) return
 
     candleRef.current.setData(
-      data.map(d => ({
+      data.map((d, index) => ({
         time: d.date as any,
         open: d.open,
         high: d.high,
         low: d.low,
         close: d.close,
+        ...(isFlatBearishCandle(d, data[index - 1]?.close)
+          ? { color: THEME.bear, borderColor: THEME.bear, wickColor: THEME.bear }
+          : {}),
       })) as CandlestickData[],
     )
 
     volRef.current.setData(
-      data.map(d => ({
+      data.map((d, index) => ({
         time: d.date as any,
         value: d.volume ?? 0,
-        color: d.close >= d.open ? THEME.volBull : THEME.volBear,
+        color: isCandleBullish(d, data[index - 1]?.close) ? THEME.volBull : THEME.volBear,
       })) as HistogramData[],
     )
 

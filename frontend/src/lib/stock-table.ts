@@ -66,14 +66,18 @@ export function getPctSortValue(r: any, key: string): number | null {
 
 /**
  * 取一列在某行上的排序标量值。builtin 列按 key 映射到行字段；ext 列走
- * `${configId}__${fieldName}`；不可排序列返回 null。
- *
+ * `${configId}__${fieldName}`；合成列按首个引用列的原始值；不可排序列返回 null。
  * 新增内置列（估值/财务/日历等）在行上就是同名字段，走 default 的 key 透传 ——
  * 只特化「行字段名与列 key 不同」或「需要与展示同口径换算」的列。
  */
 export function getSortValue(r: any, col: ColumnConfig): any {
   if (col.source.type === 'ext') {
     return r[`${col.source.configId}__${col.source.fieldName}`]
+  }
+  if (col.source.type === 'computed') {
+    // 模板首项通常是主值 (如 名次(变化) 按名次排); 引用 source 存在 part 里, 不依赖引用列是否在列表里
+    const first = col.computedConfig?.parts[0]
+    return first ? getSortValue(r, { id: first.columnId, source: first.source, label: '', visible: true }) : null
   }
   const key = col.source.key
   switch (key) {

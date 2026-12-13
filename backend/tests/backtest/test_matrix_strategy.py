@@ -11,6 +11,8 @@ from unittest.mock import patch
 import numpy as np
 import polars as pl
 import pytest
+from tivelo_backtest.research import matrix as shared_matrix
+from tivelo_backtest.research import matrix_features as shared_features
 
 from app.backtest import matrix as matrix_module
 from app.backtest.factor import FACTOR_COLUMNS, FactorBacktestService
@@ -222,9 +224,9 @@ def test_matrix_pipeline_builds_and_reuses_one_compact_valid_bar_index():
     ).matrix_strategy
 
     with patch.object(
-        matrix_module,
+        shared_matrix,
         "_build_valid_bar_index",
-        wraps=matrix_module._build_valid_bar_index,
+        wraps=shared_matrix._build_valid_bar_index,
     ) as build_index:
         MatrixStrategyPipeline().run(
             strategy,
@@ -243,6 +245,11 @@ def test_matrix_pipeline_builds_and_reuses_one_compact_valid_bar_index():
         )
 
     index = market.valid_bars
+    assert matrix_module.MarketDataMatrix is shared_matrix.MarketDataMatrix
+    assert matrix_module.MatrixComputeCache is shared_features.MatrixComputeCache
+    assert matrix_module.rolling_mean is shared_features.rolling_mean
+    assert matrix_module.valid_rolling_mean is shared_features.valid_rolling_mean
+    assert matrix_module.active_matrix_compute_cache is shared_features.active_matrix_compute_cache
     assert build_index.call_count == 1
     assert index.rows.size == panel.height
     assert index.offsets.tolist() == [0, 109, 219]
@@ -836,7 +843,7 @@ def test_matrix_cache_prunes_by_bytes_and_leaves_no_staging_directory(tmp_path):
     del first
     gc.collect()
     assert second.close[0, 0] == pytest.approx(11.0)
-    assert len(list(cache_root.glob("v4-*"))) == 1
+    assert len(list(cache_root.glob("v*-*"))) == 1
     assert list(cache_root.glob(".*.tmp")) == []
     assert len(list(cache_root.glob(".axes-v1-*.json"))) == 1
 
@@ -889,7 +896,7 @@ def test_managed_source_generation_skips_file_walk_and_invalidates_explicitly(tm
     assert changed.cache_path != first.cache_path
     del first, repeated
     gc.collect()
-    assert len(list(cache_root.glob("v4-*"))) == 1
+    assert len(list(cache_root.glob("v*-*"))) == 1
 
 
 def test_registered_builtin_matrix_strategies_share_one_cache_profile():

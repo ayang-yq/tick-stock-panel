@@ -9,7 +9,8 @@ ARG BACKEND_EXTRAS=
 ARG CODEX_CLI_VERSION=0.144.3
 
 # === Stage 1: 前端构建 ===
-FROM node:20-alpine AS frontend-builder
+# 只向运行镜像复制静态 dist，在构建机上编译一次，避免用 QEMU 运行 pnpm。
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 ARG USE_CN_MIRROR=1
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /build
@@ -76,6 +77,11 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 # Backend deps
 COPY README.md /README.md
 COPY backend/pyproject.toml backend/uv.lock* ./
+# Keep the same ../packages relation as the source checkout.
+COPY packages/tivelo-contracts /packages/tivelo-contracts
+COPY packages/tivelo-extensions /packages/tivelo-extensions
+COPY packages/tivelo-data /packages/tivelo-data
+COPY packages/tivelo-market-cn /packages/tivelo-market-cn
 # uv 原生支持同时挂多个 index(主源 + 备用源),会自动在两源中查找,
 # 比逐个重试更稳健 —— 任一源缺包时另一源补位。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
@@ -90,16 +96,23 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 # Backend code
 # 注意:Docker 里 WORKDIR=/app, 而 config.py 的 _PROJECT_ROOT 是按开发布局
 # (<root>/backend/app/) 推导的, 容器内会错算到 /。这里用环境变量显式指定
-# 三个关键路径, 确保 static / tiers / data 都指向容器内正确位置。
+# 三个关键路径；TSP_DOCKER 也确保 env_file 中的相对 DATA_DIR 按 /app 解析。
 COPY backend/app ./app
 COPY tiers.yaml /app/tiers.yaml
+# 版本号运行时兜底 (issue #513): 非冻结路径 _load_version() 读
+# /app/frontend/package.json, 缺文件会静默回退 _FALLBACK_VERSION 显示旧版本。
+COPY frontend/package.json /app/frontend/package.json
 ENV STATIC_DIR=/app/static \
     TIERS_YAML=/app/tiers.yaml \
     DATA_DIR=/app/data \
+    TSP_DOCKER=1 \
     TICKFLOW_ENV_FILE=/app/.env
 
 # Frontend 静态产物
 COPY --from=frontend-builder /build/dist ./static
+# Check the actual image inputs without copying local fingerprints into any layer.
+RUN --mount=type=bind,source=scripts/check_distribution.py,target=/tmp/check_distribution.py \
+    python3 -B /tmp/check_distribution.py ./app ./static /packages
 
 # 升级保护清单: 全量程序文件 sha256 基线 (二次开发升级对比用)。
 # 必须在 app/ 与 static/ 都落位之后生成; .venv/data 等由脚本排除规则剔除。

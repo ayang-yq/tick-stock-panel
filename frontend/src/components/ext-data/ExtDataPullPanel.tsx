@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react'
 import { motion } from 'framer-motion'
+import { useQueryClient } from '@tanstack/react-query'
 import { Loader2, Search, Check, Clock, Zap, Settings2, AlertCircle, CheckCircle2, Calendar, History, Layers, X, Database } from 'lucide-react'
 import { api, type ExtDataBackfillResult, type ExtDataConfig, type ExtPullAuth } from '@/lib/api'
 import { toast } from '@/components/Toast'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
-import { SectionHead, INPUT_CLS } from './dialogShared'
+import { invalidateExtDataQueries } from '@/lib/ext-data-cache'
+import {
+  SectionHead, INPUT_CLS, formatIntervalSummary,
+  MIN_PULL_INTERVAL_SECONDS, MAX_PULL_INTERVAL_SECONDS, validatePullInterval,
+} from './dialogShared'
 
 const AUTH_TYPE_LABELS: Record<ExtPullAuth['type'], string> = {
   none: '无',
@@ -14,6 +19,26 @@ const AUTH_TYPE_LABELS: Record<ExtPullAuth['type'], string> = {
 }
 
 const WEEKDAY_CN = ['一', '二', '三', '四', '五', '六', '日']
+
+type PullRunResult = Awaited<ReturnType<typeof api.extDataPullRun>>
+type PullTestResult = Awaited<ReturnType<typeof api.extDataPullTest>>
+
+function describeInterval(interval: string, start?: string | null, end?: string | null, tradingOnly?: boolean) {
+  return `${interval}${start && end ? ` · ${start}–${end}` : ''}${tradingOnly ? ' · 仅交易日' : ''}`
+}
+
+function PullRunFeedback({ result }: { result: PullRunResult }) {
+  const complete = result.status === 'ok'
+  return (
+    <div role="status" className="rounded-lg border border-border/60 bg-elevated/30 p-2.5 text-[11px]">
+      <span className={complete ? 'font-medium text-emerald-500' : 'font-medium text-secondary'}>
+        {complete ? '拉取成功' : result.status === 'partial' ? '部分入库' : '本次跳过'}
+      </span>
+      <span className="ml-2 text-muted">{result.date}{result.status !== 'skipped' ? ` · ${result.rows} 行` : ''}</span>
+      {!complete && result.message && <p className="mt-1 text-secondary">{result.message}</p>}
+    </div>
+  )
+}
 
 // 格式化时间显示
 function fmtTime(iso: string | null | undefined) {
@@ -35,13 +60,18 @@ export function ExtDataPullPanel({ config, onSaved }: {
   config: ExtDataConfig
   onSaved: () => void
 }) {
+  const queryClient = useQueryClient()
   const pull = config.pull
   const [showConfig, setShowConfig] = useState(false)
   const [toggling, setToggling] = useState(false)
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
   const [running, setRunning] = useState(false)
-  const [runResult, setRunResult] = useState<{ rows: number; date: string } | null>(null)
+  const [runResult, setRunResult] = useState<PullRunResult | null>(null)
   const [error, setError] = useState('')
+  const handleSaved = () => {
+    onSaved()
+    void invalidateExtDataQueries(queryClient)
+  }
 
   const enabled = optimistic ?? (pull?.enabled ?? false)
 
@@ -57,14 +87,19 @@ export function ExtDataPullPanel({ config, onSaved }: {
         : pull.schedule_period === 'monthly' ? `每月 ${pull.schedule_day ?? 1} 号`
           : '每天'
     } ${pull.schedule_time}${pull.schedule_trading_only ? ' · 仅交易日' : ''}`
-    : `每 ${pull?.schedule_minutes ?? 1440} 分钟`
+    : describeInterval(formatIntervalSummary(pull?.schedule_seconds, pull?.schedule_minutes),
+        pull?.time_window_start, pull?.time_window_end, pull?.schedule_trading_only)
+
+  const hasSource = Boolean(pull?.url?.trim() || pull?.collector?.trim())
 
   // 从已保存配置原样重建 payload 仅切换 enabled — 不掺入设置弹窗里未保存的草稿;
-  // page_start / fanout / auth.key_ref 等 UI 不暴露的字段透传保留
+  // page_start / fanout / collector / auth.key_ref 等 UI 不暴露的字段透传保留
   const buildTogglePayload = (next: boolean) => {
     if (!pull) return null
     return {
       url: pull.url,
+      collector: pull.collector ?? null,
+      collector_params: pull.collector_params ?? null,
       method: pull.method,
       headers: pull.headers,
       body: pull.body ?? undefined,
@@ -72,6 +107,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
       field_map: pull.field_map,
       auth: pull.auth ?? undefined,
       schedule_minutes: pull.schedule_minutes,
+      schedule_seconds: pull.schedule_seconds ?? null,
       enabled: next,
       schedule_time: pull.schedule_time ?? null,
       schedule_period: pull.schedule_period ?? null,
@@ -82,6 +118,9 @@ export function ExtDataPullPanel({ config, onSaved }: {
       date_param: pull.date_param ?? null,
       date_format: pull.date_format,
       time_field: pull.time_field ?? null,
+      since_param: pull.since_param ?? null,
+      full_pull_after: pull.full_pull_after ?? null,
+      granularity: pull.granularity ?? 'auto',
       timeout_seconds: pull.timeout_seconds,
       page_param: pull.page_param ?? null,
       page_size_param: pull.page_size_param ?? null,
@@ -95,7 +134,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
   // 开关 toggle: 自动保存全量配置 (切换 enabled), 后端 refresh 后立即首次拉取
   const handleToggle = (next: boolean) => {
     if (toggling) return
-    if (next && !pull?.url?.trim()) {
+    if (next && !hasSource) {
       toast('请先在「拉取设置」中填写 URL', 'error')
       return
     }
@@ -104,8 +143,8 @@ export function ExtDataPullPanel({ config, onSaved }: {
     setToggling(true); setError(''); setOptimistic(next)
     api.extDataPullConfig(config.id, payload)
       .then(() => {
-        onSaved()
-        toast(next ? '定时拉取已启用 · 立即执行首次拉取' : '定时拉取已关闭', 'success')
+        handleSaved()
+        toast(next ? '定时拉取已启用' : '定时拉取已关闭', 'success')
       })
       .catch(e => setError(e.message || '切换失败'))
       .finally(() => { setToggling(false); setOptimistic(null) })
@@ -115,9 +154,9 @@ export function ExtDataPullPanel({ config, onSaved }: {
     setRunning(true); setError(''); setRunResult(null)
     api.extDataPullRun(config.id, effTimeoutSec)
       .then(r => {
-        setRunResult({ rows: r.rows, date: r.date })
-        onSaved()
-        toast(`拉取成功 · ${r.rows} 行`, 'success')
+        setRunResult(r)
+        handleSaved()
+        if (r.status === 'ok') toast(`拉取成功 · ${r.rows} 行`, 'success')
       })
       .catch(e => setError(e.message || '执行失败'))
       .finally(() => setRunning(false))
@@ -173,12 +212,14 @@ export function ExtDataPullPanel({ config, onSaved }: {
           <div className="flex items-start gap-1.5 pt-1.5 border-t border-border/40">
             {pull.last_status === 'success' ? (
               <CheckCircle2 className="h-3 w-3 text-emerald-500 shrink-0 mt-px" />
+            ) : pull.last_status === 'skipped' ? (
+              <Clock className="h-3 w-3 text-muted shrink-0 mt-px" />
             ) : (
-              <AlertCircle className="h-3 w-3 text-danger shrink-0 mt-px" />
+              <AlertCircle className={`h-3 w-3 shrink-0 mt-px ${pull.last_status === 'partial' ? 'text-amber-500' : 'text-danger'}`} />
             )}
             <div className="min-w-0 flex-1">
-              <div className={`text-[10px] font-medium truncate ${pull.last_status === 'success' ? 'text-emerald-500' : 'text-danger'}`}>
-                {pull.last_message || (pull.last_status === 'success' ? '成功' : '失败')}
+              <div className={`text-[10px] font-medium truncate ${pull.last_status === 'error' ? 'text-danger' : 'text-secondary'}`}>
+                {pull.last_message || (pull.last_status === 'skipped' ? '本次跳过' : pull.last_status === 'partial' ? '部分入库' : pull.last_status === 'success' ? '成功' : '失败')}
               </div>
               {fmtTime(pull.last_run) && (
                 <div className="text-[9px] text-muted">{fmtTime(pull.last_run)}</div>
@@ -192,7 +233,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
       <div className="grid grid-cols-2 gap-1.5">
         <button
           onClick={handleRun}
-          disabled={running || !pull?.url}
+          disabled={running || !hasSource}
           className="inline-flex items-center justify-center gap-1 h-9 rounded-lg bg-accent/15 border border-accent/25 text-accent text-xs font-medium hover:bg-accent/20 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 transition-colors"
         >
           {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
@@ -200,8 +241,8 @@ export function ExtDataPullPanel({ config, onSaved }: {
         </button>
         <button
           onClick={() => setShowConfig(true)}
-          disabled={!pull?.url}
-          title={pull?.url ? undefined : '请先通过「新建扩展数据 → URL」创建拉取配置'}
+          disabled={!hasSource}
+          title={hasSource ? undefined : '请先通过「新建扩展数据 → URL」创建拉取配置'}
           className="inline-flex items-center justify-center gap-1 h-9 rounded-lg border border-border bg-elevated text-xs text-foreground hover:bg-border/30 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 transition-colors"
         >
           <Settings2 className="h-3.5 w-3.5" />
@@ -209,14 +250,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
         </button>
       </div>
 
-      {runResult && (
-        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] p-2.5 flex items-center justify-between text-[10px]">
-          <span className="text-emerald-500 font-medium flex items-center gap-1">
-            <CheckCircle2 className="h-3 w-3" />拉取成功
-          </span>
-          <span className="text-secondary">{runResult.rows} 行 · {runResult.date}</span>
-        </div>
-      )}
+      {runResult && <PullRunFeedback result={runResult} />}
 
       {error && (
         <div className="text-[10px] text-danger text-center bg-danger/[0.06] rounded-lg py-1.5">
@@ -227,7 +261,7 @@ export function ExtDataPullPanel({ config, onSaved }: {
       {showConfig && (
         <ExtPullConfigDialog
           config={config}
-          onSaved={onSaved}
+          onSaved={handleSaved}
           onClose={() => setShowConfig(false)}
         />
       )}
@@ -245,6 +279,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   const pull = config.pull
   const fanout = pull?.fanout
   const [url, setUrl] = useState(pull?.url ?? '')
+  const collector = pull?.collector?.trim()
+  const hasSource = Boolean(url.trim() || collector)
   const [method, setMethod] = useState(pull?.method ?? 'GET')
   const [headerStr, setHeaderStr] = useState(
     pull?.headers ? JSON.stringify(pull.headers, null, 2) : ''
@@ -254,7 +290,11 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   const [fieldMapStr, setFieldMapStr] = useState(
     pull?.field_map ? JSON.stringify(pull.field_map, null, 2) : ''
   )
-  const [schedule, setSchedule] = useState(pull?.schedule_minutes ?? 1440)
+  // 间隔: 已配置秒级 (schedule_seconds) 时以秒初始化, 否则分钟; 单位可切换
+  const [scheduleUnit, setScheduleUnit] = useState<'seconds' | 'minutes'>(
+    pull?.schedule_seconds ? 'seconds' : 'minutes'
+  )
+  const [schedule, setSchedule] = useState(pull?.schedule_seconds ?? pull?.schedule_minutes ?? 1440)
   // 调度二选一 (UI 态): 间隔制 / 固定时刻制。旧版「填了时刻就把间隔框禁用」
   // 的隐式联动发现性差, 改为显式切换; 切回间隔制时清空固定时刻
   const [scheduleMode, setScheduleMode] = useState<'interval' | 'fixed'>(pull?.schedule_time ? 'fixed' : 'interval')
@@ -267,6 +307,11 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   const [dateParam, setDateParam] = useState(pull?.date_param ?? '')
   const [dateFormat, setDateFormat] = useState(pull?.date_format ?? 'iso')
   const [timeField, setTimeField] = useState(pull?.time_field ?? '')
+  // 序列粒度: auto=按数据形态判断 | intraday=日内多盘 | daily=日级别 (钉死判断)
+  const [granularity, setGranularity] = useState<'auto' | 'intraday' | 'daily'>(pull?.granularity ?? 'auto')
+  const [sinceParam, setSinceParam] = useState(pull?.since_param ?? '')
+  // 全量兜底时刻: 过了该时刻不带 since 整日重拉一次, 补齐盘中增量可能漏掉的盘次
+  const [fullPullAfter, setFullPullAfter] = useState(pull?.full_pull_after ?? '')
   const [timeoutSec, setTimeoutSec] = useState(pull?.timeout_seconds ?? 30)
   // 分页协议 (仅 GET): 页码参数名配置后按页循环拉取
   const [pageParam, setPageParam] = useState(pull?.page_param ?? '')
@@ -277,6 +322,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
 
   // 接口鉴权: 方式入 pull 配置; Key 本体只存后端 secrets.json
   const [authType, setAuthType] = useState<ExtPullAuth['type']>(pull?.auth?.type ?? 'none')
+  const showKey = Boolean(collector) || authType !== 'none'
   const [authHeader, setAuthHeader] = useState(pull?.auth?.header ?? 'Authorization')
   const [authParam, setAuthParam] = useState(pull?.auth?.param ?? 'token')
   const [apiKey, setApiKey] = useState('')
@@ -290,8 +336,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [running, setRunning] = useState(false)
-  const [runResult, setRunResult] = useState<{ rows: number; date: string } | null>(null)
-  const [testResult, setTestResult] = useState<{ total_rows: number; preview: Record<string, unknown>[]; has_symbol: boolean } | null>(null)
+  const [runResult, setRunResult] = useState<PullRunResult | null>(null)
+  const [testResult, setTestResult] = useState<PullTestResult | null>(null)
   const [error, setError] = useState('')
 
   // 历史回补 (仅 timeseries + 接口支持按日查询)
@@ -318,30 +364,42 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
       setError('固定时刻模式请先选择时刻（或切回「按间隔」）')
       return null
     }
-    const headers = parseJson(headerStr, 'Headers')
+    const intervalError = validatePullInterval(schedule, scheduleUnit)
+    if (intervalError) {
+      setError(intervalError)
+      return null
+    }
+    const headers = collector ? pull?.headers : parseJson(headerStr, 'Headers')
     if (headers === null) return null
-    const field_map = parseJson(fieldMapStr, '字段映射')
+    const field_map = collector ? pull?.field_map : parseJson(fieldMapStr, '字段映射')
     if (field_map === null) return null
-    const auth: ExtPullAuth = {
+    const auth: ExtPullAuth | undefined = collector ? pull?.auth ?? undefined : {
       type: authType,
       header: authHeader.trim() || 'Authorization',
       param: authParam.trim() || 'token',
       // UI 不暴露 key_ref (复用其他插件的凭据): 保留已有值, 避免普通保存把它抹掉
       ...(pull?.auth?.key_ref ? { key_ref: pull.auth.key_ref } : {}),
     }
+    // 双写分钟值，版本回滚到旧版时仍能读到最接近的频率。
+    const effSeconds = scheduleUnit === 'seconds' ? schedule : null
     return {
-      url, method, headers, body: body || undefined,
+      url, collector: pull?.collector ?? null, collector_params: pull?.collector_params ?? null, method, headers, body: body || undefined,
       response_path: responsePath, field_map, auth,
-      schedule_minutes: schedule, enabled: enabledOverride ?? enabled,
+      schedule_minutes: effSeconds != null ? Math.ceil(effSeconds / 60) : schedule,
+      schedule_seconds: effSeconds,
+      enabled: enabledOverride ?? enabled,
       schedule_time: scheduleMode === 'fixed' ? scheduleTime : null,
       schedule_period: scheduleMode === 'fixed' ? schedulePeriod : null,
       schedule_day: scheduleMode === 'fixed' && schedulePeriod !== 'daily' ? scheduleDay : null,
-      schedule_trading_only: scheduleMode === 'fixed' ? scheduleTradingOnly : false,
+      schedule_trading_only: scheduleTradingOnly,
       time_window_start: timeWindowStart || null,
       time_window_end: timeWindowEnd || null,
       date_param: dateParam.trim() || null,
       date_format: dateFormat,
       time_field: timeField.trim() || null,
+      since_param: sinceParam.trim() || null,
+      full_pull_after: fullPullAfter.trim() || null,
+      granularity,
       timeout_seconds: effTimeoutSec,
       page_param: pageParam.trim() || null,
       page_size_param: pageSizeParam.trim() || null,
@@ -393,9 +451,9 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
     setRunning(true); setError(''); setRunResult(null)
     api.extDataPullRun(config.id, effTimeoutSec)
       .then(r => {
-        setRunResult({ rows: r.rows, date: r.date })
+        setRunResult(r)
         onSaved()
-        toast(`拉取成功 · ${r.rows} 行`, 'success')
+        if (r.status === 'ok') toast(`拉取成功 · ${r.rows} 行`, 'success')
       })
       .catch(e => setError(e.message || '执行失败'))
       .finally(() => setRunning(false))
@@ -420,7 +478,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   const [toggling, setToggling] = useState(false)
   const handleToggle = (next: boolean) => {
     if (toggling) return
-    if (next && !url.trim()) {
+    if (next && !hasSource) {
       toast('请先填写拉取 URL', 'error')
       return
     }
@@ -431,7 +489,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
       .then(() => api.extDataPullConfig(config.id, payload))
       .then(() => {
         onSaved()
-        toast(next ? '定时拉取已启用 · 立即执行首次拉取' : '定时拉取已关闭', 'success')
+        toast(next ? '定时拉取已启用' : '定时拉取已关闭', 'success')
       })
       .catch(e => {
         setEnabled(!next)  // 回滚
@@ -446,7 +504,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
         : schedulePeriod === 'monthly' ? `每月 ${scheduleDay} 号`
           : '每天'
     } ${scheduleTime}${scheduleTradingOnly ? ' · 仅交易日' : ''}`
-    : `每 ${schedule} 分钟`
+    : describeInterval(formatIntervalSummary(scheduleUnit === 'seconds' ? schedule : null, schedule),
+        timeWindowStart, timeWindowEnd, scheduleTradingOnly)
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -472,7 +531,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                     ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-500'
                     : 'bg-elevated border-border/60 text-muted'
                 }`}>
-                  {enabled ? '定时中' : '未启用'} · {scheduleSummary}
+                  {enabled ? '定时中' : '未启用'}
                 </span>
               </div>
             </div>
@@ -488,7 +547,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
 
         <div className="flex-1 overflow-y-auto px-6 pb-6 space-y-6">
           {/* 两级拉取配方: 目录 → 逐条目明细。展示全部关键项, 便于照抄接入自有源 */}
-          {fanout && (
+          {!collector && fanout && (
             <div className="rounded-xl border border-accent/25 bg-accent/[0.05] px-4 py-3">
               <div className="flex items-center gap-1.5 text-[11px] font-medium text-secondary">
                 <Layers className="h-3 w-3 text-accent/80" />
@@ -522,9 +581,14 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
 
           {/* 01 请求 */}
           <section>
-            <SectionHead num="01" title={fanout ? '第一级 (目录) 请求' : '请求'}>
-              <span className="text-[10px] text-muted/70">保存后「测试」会按此配置真实请求一次</span>
-            </SectionHead>
+            <SectionHead num="01" title={collector ? '采集来源' : fanout ? '第一级 (目录) 请求' : '请求'} />
+            {collector ? (
+              <div className="rounded-lg border border-border/60 bg-elevated/20 p-3">
+                <p className="text-xs font-medium text-foreground">{config.label}</p>
+                <p className="mt-1 break-all font-mono text-[11px] text-muted">{collector}</p>
+                <p className="mt-1 text-[11px] text-secondary">请求地址和解析规则由采集器管理。</p>
+              </div>
+            ) : <>
             <div className="flex gap-2">
               <select
                 value={method} onChange={e => setMethod(e.target.value)}
@@ -562,6 +626,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                 />
               </div>
             </div>
+            </>}
             <div className="mt-3">
               <div className="text-[11px] font-medium text-secondary mb-1.5">
                 拉取超时（秒）
@@ -587,7 +652,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                 disabled={toggling}
                 onClick={() => handleToggle(!enabled)}
                 className="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors duration-200 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40"
-                title={enabled ? '点击关闭定时拉取 (立即生效)' : '点击启用定时拉取 (保存当前编辑态并立即首次拉取)'}
+                title={enabled ? '关闭定时拉取' : '保存并启用定时拉取'}
+                aria-label="定时拉取"
               >
                 <span className={`absolute inset-0 rounded-full ${enabled ? 'bg-accent' : 'bg-border'}`} />
                 <span
@@ -623,12 +689,32 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                 <div className="space-y-3">
                   <div className="grid grid-cols-3 gap-2">
                     <div>
-                      <div className="text-[10px] text-muted mb-1">间隔（分钟）</div>
-                      <input
-                        type="number" min={1} value={schedule} onChange={e => setSchedule(Number(e.target.value))}
-                        title="每隔 N 分钟拉取一次 (从启用时刻起算)"
-                        className="w-full h-8 px-2.5 rounded-lg border border-border bg-base text-[11px] font-mono tabular-nums text-foreground focus:outline-none focus:ring-1 focus:ring-accent/25"
-                      />
+                      <div className="text-[10px] text-muted mb-1">间隔</div>
+                      <div className="flex gap-1">
+                        <input
+                          type="number" min={scheduleUnit === 'seconds' ? MIN_PULL_INTERVAL_SECONDS : 1}
+                          max={scheduleUnit === 'seconds' ? MAX_PULL_INTERVAL_SECONDS : undefined}
+                          step={1} value={schedule}
+                          onChange={e => setSchedule(Number(e.target.value))}
+                          title="每次拉取结束后，到下次尝试的间隔"
+                          className="w-full min-w-0 h-8 px-2.5 rounded-lg border border-border bg-base text-[11px] font-mono tabular-nums text-foreground focus:outline-none focus:ring-1 focus:ring-accent/25"
+                        />
+                        <select
+                          value={scheduleUnit}
+                          onChange={e => {
+                            const unit = e.target.value as 'seconds' | 'minutes'
+                            if (unit === scheduleUnit) return
+                            // 数值跟随换算 (5 分钟 ↔ 300 秒), 避免切单位后语义突变
+                            setSchedule(unit === 'seconds' ? schedule * 60 : Math.ceil(schedule / 60))
+                            setScheduleUnit(unit)
+                          }}
+                          title={`间隔单位: 秒 (${MIN_PULL_INTERVAL_SECONDS}~${MAX_PULL_INTERVAL_SECONDS}) / 分钟 (1~)`}
+                          className="h-8 shrink-0 rounded-lg border border-border bg-base px-1.5 text-[11px] text-foreground cursor-pointer focus:outline-none focus:ring-1 focus:ring-accent/25"
+                        >
+                          <option value="minutes">分钟</option>
+                          <option value="seconds">秒</option>
+                        </select>
+                      </div>
                     </div>
                     <div>
                       <div className="text-[10px] text-muted mb-1">窗口起（留空=不限）</div>
@@ -648,7 +734,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                     </div>
                   </div>
                   <div className="text-[10px] text-muted/70 leading-relaxed">
-                    间隔制锁相在启用时刻 — 「每天 09:30」这类日程请用固定时刻。
+                    时间按北京时间计算。同时填写起止时间才限制拉取时段。
                   </div>
                 </div>
               ) : (
@@ -693,26 +779,23 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                       )}
                     </div>
                   </div>
-                  <label className="flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox" checked={scheduleTradingOnly}
-                      onChange={e => setScheduleTradingOnly(e.target.checked)}
-                      title="跳过周六日; 法定节假日无法离线判定, 仍会按期尝试 (拉取幂等, 失败仅记状态)"
-                      className="h-3 w-3 shrink-0 accent-amber-500"
-                    />
-                    <span className="text-[10px] text-secondary">
-                      仅交易日 — 跳过周六日
-                      <span className="text-muted/70">（节假日无法离线判定，仍会按期尝试）</span>
-                    </span>
-                  </label>
                   <div className="text-[10px] text-muted/70 leading-relaxed">
-                    北京时间墙钟对齐，忽略间隔与时间窗口。
+                    按北京时间定时执行。有截止时间的任务只在截止前补拉。
                   </div>
                 </div>
               )}
 
+              <label className="flex items-center gap-1.5 cursor-pointer text-[10px] text-secondary">
+                <input
+                  type="checkbox" checked={scheduleTradingOnly}
+                  onChange={e => setScheduleTradingOnly(e.target.checked)}
+                  title="跳过周末和已确认的休市日"
+                  className="h-3 w-3 shrink-0 accent-amber-500"
+                />
+                仅交易日
+              </label>
               <div className="text-[10px] text-muted border-t border-border/40 pt-2">
-                当前生效：<span className="text-secondary">{scheduleSummary}</span>
+                调度预览：<span className="text-secondary">{scheduleSummary}</span>
               </div>
             </div>
           </section>
@@ -720,14 +803,14 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
           {/* 03 接口鉴权 (API Key) */}
           <section>
             <SectionHead num="03" title="接口鉴权（API Key）">
-              {authType !== 'none' && keyInfo && (
+              {showKey && keyInfo && (
                 <span className={`text-[10px] ${keyInfo.key_set ? 'text-emerald-500' : 'text-amber-500'}`}>
                   {keyInfo.key_set ? `已设置 ${keyInfo.masked_key}` : '未设置 Key'}
                 </span>
               )}
             </SectionHead>
-            <div className={`grid gap-3 ${authType === 'none' ? '' : 'grid-cols-3'}`}>
-              <div>
+            <div className={`grid gap-3 ${collector || authType === 'none' ? '' : 'grid-cols-3'}`}>
+              {!collector && <div>
                 <div className="text-[11px] font-medium text-secondary mb-1.5">鉴权方式</div>
                 <select
                   value={authType}
@@ -738,8 +821,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                     <option key={v} value={v}>{label}</option>
                   ))}
                 </select>
-              </div>
-              {authType === 'query' && (
+              </div>}
+              {!collector && authType === 'query' && (
                 <div>
                   <div className="text-[11px] font-medium text-secondary mb-1.5">参数名</div>
                   <input
@@ -749,7 +832,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                   />
                 </div>
               )}
-              {(authType === 'bearer' || authType === 'header') && (
+              {!collector && (authType === 'bearer' || authType === 'header') && (
                 <div>
                   <div className="text-[11px] font-medium text-secondary mb-1.5">请求头名称</div>
                   <input
@@ -759,9 +842,9 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                   />
                 </div>
               )}
-              {authType !== 'none' && (
-                <div>
-                  <div className="text-[11px] font-medium text-secondary mb-1.5">API Key</div>
+              {showKey && (
+                <label className="block">
+                  <span className="block text-[11px] font-medium text-secondary mb-1.5">API Key</span>
                   <input
                     type="password"
                     value={apiKey}
@@ -770,44 +853,70 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                     placeholder={keyInfo?.key_set ? '输入新 Key 覆盖 · 清空保存 = 删除' : '输入 API Key'}
                     className={`${INPUT_CLS} font-mono`}
                   />
-                </div>
+                </label>
               )}
             </div>
-            {authType !== 'none' && (
+            {showKey && (
               <div className="mt-2 text-[10px] text-muted/70">
                 Key 仅存本机 secrets.json（不写入配置文件、不随配置导出）；随「保存配置 / 测试」一起生效。
               </div>
             )}
           </section>
 
-          {/* 04 数据解析 */}
-          <section>
-            <SectionHead num="04" title="数据解析">
-              <span className="text-[10px] text-muted/70">从响应 JSON 到表行的映射</span>
-            </SectionHead>
+          {/* 04 数据解析 / 时序显示 */}
+          {(!collector || config.mode === 'timeseries') && <section>
+            <SectionHead num="04" title={collector ? '时序显示' : '数据解析'} />
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className={`grid gap-3 ${collector ? '' : 'grid-cols-2'}`}>
+                {!collector && <div>
                   <div className="text-[11px] font-medium text-secondary mb-1.5">响应数据路径</div>
                   <input
                     value={responsePath} onChange={e => setResponsePath(e.target.value)}
                     placeholder="data.list"
                     className={`${INPUT_CLS} font-mono`}
                   />
-                </div>
+                </div>}
                 <div>
                   <div className="text-[11px] font-medium text-secondary mb-1.5">
                     时间字段
-                    <span className="ml-1.5 text-[10px] font-normal text-muted">日内多行数据填，如 ts</span>
+                    {!collector && <span className="ml-1.5 text-[10px] font-normal text-muted">日内多行数据填，如 ts；无时间列填 __pull_ts__</span>}
                   </div>
                   <input
                     value={timeField} onChange={e => setTimeField(e.target.value)}
-                    placeholder="ts · 留空=每日快照表"
-                    title="配置后同一代码允许一天多行, 按代码+时间列去重"
+                    aria-label="时间字段"
+                    placeholder={collector ? '采集器输出的时间列' : 'ts / __pull_ts__ · 留空=每日快照表'}
+                    title="配置后同一代码允许一天多行, 按代码+时间列去重; 填 __pull_ts__ 时自动注入每次拉取的时刻, 盘中多次拉取各存一盘"
                     className={`${INPUT_CLS} font-mono`}
                   />
                 </div>
               </div>
+              <div>
+                <div className="text-[11px] font-medium text-secondary mb-1.5">
+                  默认显示周期
+                  <span className="ml-1.5 text-[10px] font-normal text-muted">列表中每一列还可单独选择</span>
+                </div>
+                <select
+                  aria-label="默认显示周期"
+                  value={granularity} onChange={e => setGranularity(e.target.value as 'auto' | 'intraday' | 'daily')}
+                  title="列表迷你图列与序列接口按此口径取数; 自动判断依据时间列数据形态"
+                  className="h-9 w-full rounded-lg border border-border bg-base px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-accent/25 focus:border-accent/50"
+                >
+                  <option value="auto">
+                    {`自动判断${config.granularity_effective
+                      ? `（当前: ${config.granularity_effective === 'intraday' ? '日内多盘' : '日级别'}${config.granularity_effective === 'intraday' && config.plate ? ` · ${config.plate.plates} 盘` : ''}）`
+                      : '（暂无数据）'}`}
+                  </option>
+                  <option value="intraday" disabled={!timeField.trim()}>按日内（当天全部盘次）</option>
+                  <option value="daily">按日（近 N 日，每天一值）</option>
+                </select>
+                <p className="mt-1 text-[10px] text-muted/70">显示周期不改变原始记录；按日展示时，同一天取最后一个有效值。</p>
+                {granularity === 'auto' && (
+                  <div className="mt-1 text-[10px] text-muted/70">
+                    按时间列数据形态判断: 存在非零时刻 → 日内多盘; 日期形态 / 00:00:00 / 未配时间字段 → 日级别
+                  </div>
+                )}
+              </div>
+              {!collector && <>
               <div>
                 <div className="text-[11px] font-medium text-secondary mb-1.5">
                   字段映射（外部名 → 内部名，JSON，可选）
@@ -846,6 +955,39 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
               </div>
               <div>
                 <div className="text-[11px] font-medium text-secondary mb-1.5">
+                  增量参数名
+                  <span className="ml-1.5 text-[10px] font-normal text-muted">盘中多盘表填，如 since · 免每次全量重拉</span>
+                </div>
+                <input
+                  value={sinceParam} onChange={e => setSinceParam(e.target.value)}
+                  placeholder="since · 留空=每次全量"
+                  disabled={!timeField.trim()}
+                  title="每次拉取自动带上本地已有最大时间值 (?参数=值), 源只返回其后数据; 缺多少补多少, 本地无数据时自动整日全量。需先配置时间字段; 两级拉取不适用"
+                  className="h-9 w-full rounded-lg border border-border bg-base px-3 text-xs font-mono text-foreground placeholder:text-muted/40 focus:outline-none focus:ring-1 focus:ring-accent/25 focus:border-accent/50 transition-shadow disabled:opacity-40"
+                />
+                {!timeField.trim() && (
+                  <div className="mt-1 text-[10px] text-muted/70">需先填「时间字段」才能增量续传</div>
+                )}
+              </div>
+              <div>
+                <div className="text-[11px] font-medium text-secondary mb-1.5">
+                  全量兜底时刻
+                  <span className="ml-1.5 text-[10px] font-normal text-muted">可选 · 如 09:41 · 过后整日重拉一次补齐缺口</span>
+                </div>
+                <input
+                  type="time"
+                  value={fullPullAfter} onChange={e => setFullPullAfter(e.target.value)}
+                  placeholder="09:41 · 留空=不做兜底"
+                  disabled={!sinceParam.trim()}
+                  title="过了该时刻（北京时间）的拉取不再带增量游标，整日全量重拉一次，补齐盘中增量可能漏掉的盘次（TSP 停机、数据源补采晚于最后一次增量）。每天只兜底一次，成功后当天不再重复。需先配置增量参数名"
+                  className="h-9 w-full rounded-lg border border-border bg-base px-3 text-xs font-mono text-foreground placeholder:text-muted/40 focus:outline-none focus:ring-1 focus:ring-accent/25 focus:border-accent/50 transition-shadow disabled:opacity-40"
+                />
+                {!sinceParam.trim() && (
+                  <div className="mt-1 text-[10px] text-muted/70">需先填「增量参数名」才能配置兜底</div>
+                )}
+              </div>
+              <div>
+                <div className="text-[11px] font-medium text-secondary mb-1.5">
                   分页（仅 GET）
                     <span className="ml-1.5 text-[10px] font-normal text-muted">留空页码参数=单次请求</span>
                   </div>
@@ -880,11 +1022,12 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                     />
                   </div>
               </div>
+              </>}
             </div>
-          </section>
+          </section>}
 
           {/* 05 历史回补 (仅 timeseries + 接口支持按日查询) */}
-          {config.mode === 'timeseries' && (
+          {!collector && config.mode === 'timeseries' && (
             <section>
               <SectionHead num="05" title="历史回补">
                 {!dateParam.trim() && <span className="text-[10px] text-amber-500">需先填日期参数名并保存</span>}
@@ -937,23 +1080,21 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
             </section>
           )}
 
-          {runResult && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] p-3 flex items-center justify-between text-[11px]">
-              <span className="text-emerald-500 font-medium flex items-center gap-1">
-                <CheckCircle2 className="h-3.5 w-3.5" />拉取成功
-              </span>
-              <span className="text-secondary">{runResult.rows} 行 · {runResult.date}</span>
-            </div>
-          )}
+          {runResult && <PullRunFeedback result={runResult} />}
 
           {testResult && (
-            <div className="rounded-lg border border-accent/30 bg-accent/[0.04] p-3 space-y-1.5">
+            <div role="status" className="rounded-lg border border-accent/30 bg-accent/[0.04] p-3 space-y-1.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-accent font-medium">测试成功</span>
-                <span className="text-secondary">{testResult.total_rows} 行</span>
+                <span className="text-accent font-medium">
+                  {testResult.status === 'skipped' ? '本次测试跳过' : testResult.status === 'partial' ? '测试返回部分数据' : '测试成功'}
+                </span>
+                {testResult.status !== 'skipped' && <span className="text-secondary">{testResult.total_rows} 行</span>}
               </div>
-              {!testResult.has_symbol && (
-                <div className="text-[11px] text-amber-500">数据缺少 symbol 字段，请配置字段映射</div>
+              {testResult.status !== 'ok' && testResult.message && <p className="text-[11px] text-secondary">{testResult.message}</p>}
+              {testResult.total_rows > 0 && !testResult.has_symbol && !config.market_level && (
+                <div className="text-[11px] text-amber-500">
+                  {collector ? '采集器输出缺少标的代码' : '数据缺少 symbol 字段，请配置字段映射'}
+                </div>
               )}
               {testResult.preview.length > 0 && (
                 <pre className="text-[9px] font-mono text-muted bg-elevated rounded px-2 py-1.5 overflow-x-auto max-h-32">
@@ -964,7 +1105,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
           )}
 
           {error && (
-            <div className="flex items-start gap-2 text-[11px] text-danger bg-danger/5 border border-danger/20 rounded-lg px-3 py-2.5">
+            <div role="alert" className="flex items-start gap-2 text-[11px] text-danger bg-danger/5 border border-danger/20 rounded-lg px-3 py-2.5">
               <AlertCircle className="h-3.5 w-3.5 mt-px shrink-0" />
               <span className="leading-relaxed">{error}</span>
             </div>
@@ -974,7 +1115,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
         <div className="flex items-center gap-2 px-6 py-4 border-t border-border/50 bg-elevated/30">
           <button
             onClick={handleTest}
-            disabled={testing || !url}
+            disabled={testing || !hasSource}
             className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg border border-border bg-elevated text-xs text-foreground hover:bg-border/30 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 transition-colors"
           >
             {testing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
@@ -982,7 +1123,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
           </button>
           <button
             onClick={handleRun}
-            disabled={running || !url}
+            disabled={running || !hasSource}
             className="inline-flex items-center gap-1.5 h-9 px-4 rounded-lg bg-accent/15 border border-accent/25 text-accent text-xs font-medium hover:bg-accent/20 disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 transition-colors"
           >
             {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
@@ -991,7 +1132,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
           <div className="flex-1" />
           <button
             onClick={() => handleSave(false)}
-            disabled={saving || !url}
+            disabled={saving || !hasSource}
             className="inline-flex items-center gap-1.5 h-9 px-5 rounded-lg bg-accent text-white text-xs font-medium hover:bg-accent/90 active:translate-y-px disabled:opacity-40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40 transition-all shadow-sm shadow-accent/20"
           >
             {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}

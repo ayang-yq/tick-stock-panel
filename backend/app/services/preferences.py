@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 from app.services.fs_utils import atomic_write_text
@@ -29,35 +31,70 @@ def _path() -> Path:
     return p
 
 
+_SAVE_LOCK = threading.RLock()
+
+
 def _invalidate_cache() -> None:
     global _cache, _cache_sig
-    _cache = None
-    _cache_sig = None
+    with _SAVE_LOCK:
+        _cache = None
+        _cache_sig = None
+
+
+def data_source_stamp() -> tuple:
+    """Opaque config version; routine last-fetch persistence must not invalidate pulls."""
+    from app.config import settings
+
+    data = load()
+    data.pop("last_fetch_ms", None)
+    data.pop("chart_indicators", None)
+    data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_periods", None)
+    data.pop("stock_info_bar_layout", None)
+    data.pop("index_intraday_equal_weight_enabled", None)
+    result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
+    for name in ("secrets.json",):
+        path = settings.data_dir / "user_data" / name
+        try:
+            stat = path.stat()
+            result.append((stat.st_mtime_ns, stat.st_size))
+        except FileNotFoundError:
+            result.append(None)
+    return (str(settings.data_dir.resolve()), *result)
 
 
 def load() -> dict:
-    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
+    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。
+
+    整段读盘纳入 _SAVE_LOCK: 既消除 _cache 读写 TOCTOU, 也防止 Windows 下并发
+    save() 的 os.replace 因读句柄未关闭触发 PermissionError (WinError 5/32)。
+    """
     global _cache, _cache_sig
-    p = _path()
-    try:
-        sig = (p.stat().st_mtime_ns, p.stat().st_size)
-    except OSError:
-        return {}
-    if _cache is not None and sig == _cache_sig:
-        return copy.deepcopy(_cache)
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logger.warning("preferences.json malformed: %s", e)
-        return {}
-    _cache = data
-    _cache_sig = sig
-    return copy.deepcopy(_cache)
+    with _SAVE_LOCK:
+        p = _path()
+        try:
+            sig = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            return {}
+        if _cache is not None and sig == _cache_sig:
+            return copy.deepcopy(_cache)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            logger.warning("preferences.json malformed: %s", e)
+            return {}
+        _cache = data
+        _cache_sig = sig
+        return copy.deepcopy(data)
 
 
-_SAVE_LOCK = threading.Lock()
+@contextmanager
+def mutation():
+    """Serialize multi-step preference changes with ordinary merge-writes."""
+    with _SAVE_LOCK:
+        yield
 
 
 def save(updates: dict) -> dict:
@@ -78,6 +115,67 @@ def save(updates: dict) -> dict:
 
 def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
+
+
+def get_index_intraday_equal_weight_enabled() -> bool:
+    """是否开启侧栏指数分时等权黄线计算 (默认 True)。"""
+    return bool(load().get("index_intraday_equal_weight_enabled", True))
+
+
+# ── 集合竞价策略评估窗口 ──────────────────────────────
+# 竞价策略要在开盘前出结果 (默认 9:26 左右), 才能在 9:30 前留出决策时间。
+# 窗口必须晚于数据源的定型时刻: 9:25 撮合后逐股结果还要刷新 30~45s, TSP-Hub
+# 的定型盘约 9:25:40~9:26:10 落盘, 本地增量拉取再等一个轮询周期。数据源行为
+# 会变 (2026-11 之前 9:24 就有数据, 之后要到 9:25), 故做成可配置而非写死。
+_AUCTION_WINDOW_DEFAULT_START = "09:25:30"
+_AUCTION_WINDOW_DEFAULT_END = "09:30:00"
+
+
+def _norm_clock(value, default: str) -> str:
+    """"HH:MM" / "HH:MM:SS" 归一为 "HH:MM:SS"; 非法值回退默认 (fail-safe)。"""
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return default
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError:
+        return default
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def get_auction_strategy_window() -> tuple[bool, str, str]:
+    """竞价策略评估窗口 (enabled, start, end)。默认 09:25:30~09:30:00 开启。
+
+    窗口内只评估 type=strategy 规则: 竞价策略读的是 9:25 撮合定型盘 (口径正确),
+    而价格/信号/板块类规则仍锁连续竞价时段, 避免用竞价指示价误触发。
+    """
+    data = load()
+    enabled = bool(data.get("auction_strategy_window_enabled", True))
+    start = _norm_clock(data.get("auction_strategy_window_start"), _AUCTION_WINDOW_DEFAULT_START)
+    end = _norm_clock(data.get("auction_strategy_window_end"), _AUCTION_WINDOW_DEFAULT_END)
+    return enabled, start, end
+
+
+def set_auction_strategy_window(
+    *, enabled: bool | None = None, start: str | None = None, end: str | None = None,
+) -> tuple[bool, str, str]:
+    """保存竞价策略评估窗口。只更新传入的字段, 其余保持原值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["auction_strategy_window_enabled"] = bool(enabled)
+    if start is not None:
+        updates["auction_strategy_window_start"] = _norm_clock(
+            start, _AUCTION_WINDOW_DEFAULT_START)
+    if end is not None:
+        updates["auction_strategy_window_end"] = _norm_clock(
+            end, _AUCTION_WINDOW_DEFAULT_END)
+    if updates:
+        save(updates)
+    return get_auction_strategy_window()
 
 
 def get_watchlist_groups_in_nav() -> bool:
@@ -101,6 +199,148 @@ def set_realtime_quote_interval(interval: float) -> float:
 
 def get_minute_sync_enabled() -> bool:
     return load().get("minute_sync_enabled", False)
+
+
+STOCK_PREVIEW_DAILY_BARS_MAX = 2**53 - 1  # JavaScript 安全整数上限
+
+
+def valid_stock_preview_daily_bars(value: object) -> bool:
+    return type(value) is int and 1 <= value <= STOCK_PREVIEW_DAILY_BARS_MAX
+
+
+def get_stock_preview_daily_bars() -> int:
+    value = load().get("stock_preview_daily_bars")
+    return value if valid_stock_preview_daily_bars(value) else 60
+
+
+BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(
+    {"daily", "intraday", "weekly", "monthly", "quarterly", "yearly", "m1", "m5", "m15", "m30", "m60"}
+)
+_BUILTIN_MINUTE_MULTIPLIERS = frozenset({1, 5, 15, 30, 60})
+STOCK_PREVIEW_SIDE_INTRADAY_MODES = frozenset({"daily_only", "always", "off"})
+STOCK_PREVIEW_SIDE_PANEL_FIELDS = frozenset({"side_panel", "side_indicator_mode", "side_auto_pairs"})
+_SIDE_PANEL_EXTENSION = re.compile(r"extension:[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+DEFAULT_STOCK_PREVIEW_PERIODS: dict = {
+    "default_period": "daily",
+    "pinned": ["daily", "intraday"],
+    "menu": ["weekly", "monthly", "m15", "m60"],
+    "custom": [],
+    "side_intraday": "daily_only",
+    "side_panel": "intraday",
+    "side_indicator_mode": "compact",
+    "side_auto_pairs": {},
+}
+
+
+def validate_stock_preview_periods(raw: object) -> dict:
+    """校验并规范化个股详情周期配置；非法时抛 ValueError。"""
+    if not isinstance(raw, dict):
+        raise ValueError("个股详情周期配置必须为对象")
+
+    allowed_keys = {"default_period", "pinned", "menu", "custom", "side_intraday"} | STOCK_PREVIEW_SIDE_PANEL_FIELDS
+    unknown = set(raw.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"包含未知配置项: {', '.join(sorted(unknown))}")
+
+    raw_custom = raw.get("custom", [])
+    if not isinstance(raw_custom, list) or len(raw_custom) > 12:
+        raise ValueError("自定义周期列表无效或超过上限(12)")
+    custom: list[dict] = []
+    custom_ids: set[str] = set()
+    for item in raw_custom:
+        if not isinstance(item, dict):
+            raise ValueError("自定义周期项必须为对象")
+        unit = item.get("unit")
+        mult = item.get("multiplier")
+        if unit not in ("day", "minute") or type(mult) is not int:
+            raise ValueError("自定义周期单位仅支持 day/minute，倍数必须为整数")
+        if unit == "day" and not (2 <= mult <= 120):
+            raise ValueError("自定义日周期必须在 2~120 交易日之间")
+        if unit == "minute" and (not (2 <= mult <= 240) or mult in _BUILTIN_MINUTE_MULTIPLIERS):
+            raise ValueError("自定义分钟周期必须在 2~240 分钟之间且不能与内置周期重复")
+        expected_id = f"custom:{mult}{'d' if unit == 'day' else 'm'}"
+        item_id = item.get("id", expected_id)
+        if item_id != expected_id:
+            raise ValueError(f"自定义周期 ID 与规则不匹配: {item_id}")
+        if expected_id in custom_ids:
+            raise ValueError(f"自定义周期重复: {expected_id}")
+        raw_label = item.get("label")
+        default_label = f"{mult}日" if unit == "day" else f"{mult}分"
+        label = (raw_label.strip() if isinstance(raw_label, str) else "") or default_label
+        if len(label) > 16:
+            raise ValueError("自定义周期名称不能超过 16 个字符")
+        custom_ids.add(expected_id)
+        custom.append({"id": expected_id, "unit": unit, "multiplier": mult, "label": label})
+
+    valid_ids = BUILTIN_STOCK_PREVIEW_PERIOD_IDS | custom_ids
+
+    def _clean_list(name: str, default: list[str], *, allow_empty: bool, max_len: int) -> list[str]:
+        val = raw.get(name, default)
+        if not isinstance(val, list):
+            raise ValueError(f"{name} 必须为列表")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in val:
+            if not isinstance(entry, str) or entry not in valid_ids:
+                raise ValueError(f"{name} 包含无效周期: {entry}")
+            if entry not in seen:
+                seen.add(entry)
+                cleaned.append(entry)
+        if not allow_empty and not cleaned:
+            raise ValueError(f"{name} 至少保留一个周期")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{name} 超过上限({max_len})")
+        return cleaned
+
+    pinned = _clean_list("pinned", list(DEFAULT_STOCK_PREVIEW_PERIODS["pinned"]), allow_empty=False, max_len=12)
+    pinned_set = set(pinned)
+    menu_raw = _clean_list("menu", list(DEFAULT_STOCK_PREVIEW_PERIODS["menu"]), allow_empty=True, max_len=24)
+    menu = [pid for pid in menu_raw if pid not in pinned_set]
+
+    default_period = raw.get("default_period", DEFAULT_STOCK_PREVIEW_PERIODS["default_period"])
+    if not isinstance(default_period, str) or default_period not in valid_ids:
+        raise ValueError(f"默认周期无效: {default_period}")
+
+    side_intraday = raw.get("side_intraday", DEFAULT_STOCK_PREVIEW_PERIODS["side_intraday"])
+    if not isinstance(side_intraday, str) or side_intraday not in STOCK_PREVIEW_SIDE_INTRADAY_MODES:
+        raise ValueError(f"副面板展开模式无效: {side_intraday}")
+
+    side_panel = raw.get("side_panel", DEFAULT_STOCK_PREVIEW_PERIODS["side_panel"])
+    if not isinstance(side_panel, str) or (
+        side_panel != "auto" and side_panel not in valid_ids and not _SIDE_PANEL_EXTENSION.fullmatch(side_panel)
+    ):
+        raise ValueError(f"副面板类型无效: {side_panel}")
+    side_indicator_mode = raw.get("side_indicator_mode", DEFAULT_STOCK_PREVIEW_PERIODS["side_indicator_mode"])
+    if side_indicator_mode not in ("compact", "custom"):
+        raise ValueError("副面板指标模式仅支持 compact/custom")
+    side_auto_pairs = raw.get("side_auto_pairs", {})
+    if not isinstance(side_auto_pairs, dict):
+        raise ValueError("副面板自动配对必须为对象")
+    for source, target in side_auto_pairs.items():
+        if source == "intraday" or source not in valid_ids or not isinstance(target, str) or (
+            target not in valid_ids or target == source
+        ):
+            raise ValueError(f"副面板自动配对周期无效: {source}")
+
+    return {
+        "default_period": default_period,
+        "pinned": pinned,
+        "menu": menu,
+        "custom": custom,
+        "side_intraday": side_intraday,
+        "side_panel": side_panel,
+        "side_indicator_mode": side_indicator_mode,
+        "side_auto_pairs": dict(side_auto_pairs),
+    }
+
+
+def get_stock_preview_periods() -> dict:
+    raw = load().get("stock_preview_periods")
+    try:
+        return validate_stock_preview_periods({} if raw is None else raw)
+    except ValueError:
+        return validate_stock_preview_periods({})
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -262,6 +502,74 @@ def get_daily_batch_compress() -> bool:
     return bool(raw)
 
 
+# ===== 批量端点单请求标的数上限 (daily-batch / minute-batch) =====
+# 这两个上限是「单请求成本」的闸门, 不是业务契约: 成本 ≈ 标的数 × 每只根数
+# (日K 约 12 根, 分时约 240 根, 差 20 倍), 所以两档独立配置而非共用一个数。
+# 上限同时也是前端的单批分块大小 —— 前端读同一偏好分块, 不会发出必然被拒的
+# 请求 (此前 400/300/300 三处硬编码, 任一处不一致即全站 400)。
+def get_daily_batch_symbols() -> int:
+    """daily-batch 单请求标的数上限。默认 2000, 范围 [50, 5000]。"""
+    raw = load().get("daily_batch_symbols", 400)
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        size = 400
+    return max(50, min(5000, size))
+
+
+def set_daily_batch_symbols(size: int) -> int:
+    size = max(50, min(5000, int(size)))
+    save({"daily_batch_symbols": size})
+    return size
+
+
+def get_minute_batch_symbols() -> int:
+    """minute-batch 单请求标的数上限。默认 400, 范围 [50, 2000]。
+
+    分时每只回 ~240 根 (日K ~12 根), 同样的标的数内存/传输量高一个量级,
+    因此上限与推荐区间都比日K保守。
+    """
+    raw = load().get("minute_batch_symbols", 400)
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        size = 400
+    return max(50, min(2000, size))
+
+
+def set_minute_batch_symbols(size: int) -> int:
+    size = max(50, min(2000, int(size)))
+    save({"minute_batch_symbols": size})
+    return size
+
+
+# ===== 回测/优化 worker RSS 上限 (GiB) =====
+# 环境变量 TICK_WORKER_RSS_LIMIT_BYTES 仍是更高优先级的部署级覆盖 (见
+# app/backtest/worker.py 的解析顺序); 这里只承接设置页的界面化配置。
+_BACKTEST_RSS_LIMIT_GIB_DEFAULT = 6
+_BACKTEST_RSS_LIMIT_GIB_MAX = 64
+
+
+def get_backtest_worker_rss_limit_gib() -> int:
+    """回测/优化独立 worker 的 RSS 上限 (GiB)。默认 6, 范围 [0, 64], 0 = 不限制。
+
+    单位是 GiB 而非字节: 界面与报错文案均以 GiB 呈现, 换算只发生在
+    worker.py 的字节级解析处, 避免两套单位并存。
+    """
+    raw = load().get("backtest_worker_rss_limit_gib", _BACKTEST_RSS_LIMIT_GIB_DEFAULT)
+    try:
+        gib = int(raw)
+    except (TypeError, ValueError):
+        gib = _BACKTEST_RSS_LIMIT_GIB_DEFAULT
+    return max(0, min(_BACKTEST_RSS_LIMIT_GIB_MAX, gib))
+
+
+def set_backtest_worker_rss_limit_gib(gib: int) -> int:
+    gib = max(0, min(_BACKTEST_RSS_LIMIT_GIB_MAX, int(gib)))
+    save({"backtest_worker_rss_limit_gib": gib})
+    return gib
+
+
 def _allowed_data_providers() -> set[str]:
     try:
         from app.data_providers import custom as custom_sources
@@ -270,40 +578,64 @@ def _allowed_data_providers() -> set[str]:
         return set(_ALLOWED_DATA_PROVIDERS)
 
 
+def _validated_provider(raw: str, pref_key: str) -> str:
+    """数据源偏好白名单校验。非法/已卸载的源回退 tickflow 并告警。
+
+    静默回退曾让「配了 fuyao 却全程走免费档」无从排查 (fuyao 事件的
+    定位难点之一): 回退必须留痕。
+    """
+    if raw in _allowed_data_providers():
+        return raw
+    logger.warning(
+        "数据源偏好 %s=%r 不在可用列表 %s, 回退 tickflow",
+        pref_key, raw, sorted(_allowed_data_providers()))
+    return "tickflow"
+
+
+def configured_daily_data_provider() -> str:
+    """Return the explicit selection before the legacy availability fallback."""
+    return str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
+
+
 def get_daily_data_provider() -> str:
-    provider = str(load().get("daily_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(configured_daily_data_provider(), "daily_data_provider")
 
 
 def get_adj_factor_provider() -> str:
     # 「跟随日K」(same_as_daily) 特殊值已下线: 存量配置里的旧值按非法值回退 tickflow
-    provider = str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(configured_adj_factor_provider(), "adj_factor_provider")
+
+
+def configured_adj_factor_provider() -> str:
+    return str(load().get("adj_factor_provider", "tickflow") or "tickflow").lower()
+
+
+def configured_minute_data_provider() -> str:
+    return str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
 
 
 def get_minute_data_provider() -> str:
-    provider = str(load().get("minute_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(configured_minute_data_provider(), "minute_data_provider")
 
 
 def get_full_minute_data_provider() -> str:
     provider = str(load().get("full_minute_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(provider, "full_minute_data_provider")
 
 
 def get_depth5_data_provider() -> str:
     provider = str(load().get("depth5_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(provider, "depth5_data_provider")
 
 
 def get_realtime_data_provider() -> str:
     provider = str(load().get("realtime_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(provider, "realtime_data_provider")
 
 
 def get_financial_provider() -> str:
     provider = str(load().get("financial_data_provider", "tickflow") or "tickflow").lower()
-    return provider if provider in _allowed_data_providers() else "tickflow"
+    return _validated_provider(provider, "financial_data_provider")
 
 
 # ===== 盘后管道拉取内容开关 (A股 / ETF / 指数 独立控制) =====
@@ -721,6 +1053,75 @@ def set_mining_schedule(enabled: bool, weekday: int, profile: str) -> dict:
     return result
 
 
+def get_guardian_schedule() -> dict:
+    """策略守护 (发布后持续复验) 配置。历史缺键时整体回退默认 (默认关闭)。"""
+    data = load()
+    enabled = data.get("guardian_schedule_enabled", False)
+    if not isinstance(enabled, bool):
+        enabled = False
+    watch = _guardian_pct(data.get("guardian_watch_pct"), 0.2)
+    retire = _guardian_pct(data.get("guardian_retire_pct"), 0.5)
+    if not 0.0 < watch < retire <= 1.0:
+        watch, retire = 0.2, 0.5
+    k_max = data.get("guardian_k_max", 4)
+    if isinstance(k_max, bool) or not isinstance(k_max, int) or not 2 <= k_max <= 4:
+        k_max = 4
+    slot_limit = data.get("lab_mined_slot_limit", 10)
+    if (
+        isinstance(slot_limit, bool)
+        or not isinstance(slot_limit, int)
+        or not 0 <= slot_limit <= 50
+    ):
+        slot_limit = 10
+    return {
+        "guardian_schedule_enabled": enabled,
+        "guardian_watch_pct": watch,
+        "guardian_retire_pct": retire,
+        "guardian_k_max": k_max,
+        "lab_mined_slot_limit": slot_limit,
+    }
+
+
+def set_guardian_schedule(
+    enabled: bool,
+    watch_pct: float,
+    retire_pct: float,
+    k_max: int,
+    lab_mined_slot_limit: int = 10,
+) -> dict:
+    """校验并一次写入守护/实验室配置整组 (阈值语义与 backtest.guardian 一致)。"""
+    from app.backtest.guardian import GuardianThresholds
+
+    thresholds = GuardianThresholds(
+        watch_pct=watch_pct, retire_pct=retire_pct, k_max=k_max
+    )
+    if (
+        isinstance(lab_mined_slot_limit, bool)
+        or not isinstance(lab_mined_slot_limit, int)
+        or not 0 <= lab_mined_slot_limit <= 50
+    ):
+        raise ValueError("lab mined slot limit must be between 0 and 50 (0 = unlimited)")
+    result = {
+        "guardian_schedule_enabled": bool(enabled),
+        "guardian_watch_pct": thresholds.watch_pct,
+        "guardian_retire_pct": thresholds.retire_pct,
+        "guardian_k_max": thresholds.k_max,
+        "lab_mined_slot_limit": lab_mined_slot_limit,
+    }
+    save(result)
+    return result
+
+
+def _guardian_pct(value, default: float) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0.0 < float(value) <= 1.0
+    ):
+        return default
+    return float(value)
+
+
 def get_review_push_channels() -> list[str]:
     """复盘推送渠道(多选) — 选定的外部工具列表, 复盘归档后逐个推送。
 
@@ -845,6 +1246,23 @@ def get_system_notify_enabled() -> bool:
 def set_system_notify_enabled(enabled: bool) -> bool:
     """保存系统通知开关。"""
     save({"system_notify_enabled": bool(enabled)})
+    return bool(enabled)
+
+
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认关闭, 需要时在设置页显式打开。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选)。默认关闭:
+    配了 Webhook 地址是为了收策略告警, 自动跟单的成交/下单是高频事件, 默认就
+    推会把告警刷没。偏好文件里没有这个键 (新装/重置) 时也按关闭处理, 避免
+    换机器部署后模拟盘推送又回来。
+    """
+    return bool(load().get("paper_webhook_enabled", False))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
     return bool(enabled)
 
 
@@ -1044,6 +1462,38 @@ def get_screener_auto_run() -> bool:
     return load().get("screener_auto_run", True)
 
 
+def get_assistant_auto_approve_actions() -> bool:
+    """AI 助手的动作工具是否免确认直接执行。默认关。
+
+    默认关是安全底线: 打开后 create_signal_strategy / run_backtest /
+    add_to_watchlist / sync_data 会不经用户点按就执行 (写信号文件、改自选、
+    触发数据补全)。存量用户不能因为升级而静默变成全自动。
+    只影响动作确认, 不影响轮次检查点 (那是防跑飞的安全阀, 见 chat_service)。
+    """
+    return bool(load().get("assistant_auto_approve_actions", False))
+
+
+def set_assistant_auto_approve_actions(enabled: bool) -> bool:
+    """保存 AI 助手免确认开关。"""
+    save({"assistant_auto_approve_actions": bool(enabled)})
+    return bool(enabled)
+
+
+def get_assistant_mask_enabled() -> bool:
+    """AI 助手打开时是否在页面主体上盖毛玻璃遮罩 (点击遮罩关闭助手)。默认开。
+
+    纯前端视觉/交互偏好, 后端只负责持久化; 关闭后恢复非模态体验
+    (页面主体可正常交互, 边看行情边问)。
+    """
+    return bool(load().get("assistant_mask_enabled", True))
+
+
+def set_assistant_mask_enabled(enabled: bool) -> bool:
+    """保存 AI 助手毛玻璃遮罩开关。"""
+    save({"assistant_mask_enabled": bool(enabled)})
+    return get_assistant_mask_enabled()
+
+
 def get_strategy_monitor_ids() -> list[str]:
     """返回监控池中的策略 ID。"""
     return load().get("strategy_monitor_ids", [])
@@ -1103,6 +1553,36 @@ def get_realtime_monitor_config() -> dict:
 def get_nav_order() -> list[str]:
     """返回左侧菜单的自定义排序（内置页面 path + 扩展分析菜单 id）。"""
     return load().get("nav_order", [])
+
+
+def get_nav_layout() -> dict | None:
+    from app.services.nav_layout import validate_nav_layout
+
+    raw = load().get("nav_layout")
+    if raw is None:
+        return None
+    try:
+        return validate_nav_layout(raw)
+    except ValueError:
+        return None
+
+
+def set_nav_layout(value: dict | None, hidden: list[str] | None = None) -> dict | None:
+    from app.services.nav_layout import flat_nav_order, validate_nav_layout
+
+    cleaned = validate_nav_layout(value) if value is not None else None
+    with mutation():
+        raw = load().get("nav_layout")
+        if isinstance(raw, dict) and raw.get("v", 1) != 1:
+            raise ValueError("导航布局由更高版本创建，请升级后再修改")
+        updates: dict = {"nav_layout": cleaned}
+        if cleaned is not None:
+            # 平铺副本供旧版本回退，归属和顺序始终在同一次原子写入中更新。
+            updates["nav_order"] = flat_nav_order(cleaned)
+        if hidden is not None:
+            updates["nav_hidden"] = list(dict.fromkeys(x for x in hidden if x != "/"))
+        save(updates)
+    return cleaned
 
 
 def set_nav_order(order: list[str]) -> list[str]:
@@ -1248,6 +1728,17 @@ _UI_PREFS_KEYS = (
     "voice_broadcast_rate",
     "stock_external_template",
     "page_zoom",
+    # 界面局部状态的跨端副本 (随配置备份迁移): 监控徽标/设置页收起/回测列表高度/导航形态
+    "monitor_badge_enabled",
+    "settings_nav_collapsed",
+    "bt_strategy_list_maxh",
+    "nav_state",
+    "nav_groups",
+    # AI 助手悬浮球显隐 (assistant.fab.enabled 的后端副本) — 同样受端口漂移影响
+    "assistant_fab_enabled",
+    # JSON 文本沿用标量契约，保存统一策略池的 ID 顺序与显式空选择。
+    "strategy_pool",
+    "theme",
 )
 _UI_PREFS_MAX_JSON = 16 * 1024
 
@@ -1268,17 +1759,28 @@ def set_ui_prefs(updates: dict) -> dict:
     """
     if not isinstance(updates, dict):
         raise ValueError("ui_prefs 需为对象")
-    current = get_ui_prefs()
-    for key, value in updates.items():
-        if key not in _UI_PREFS_KEYS:
-            continue
-        if value is None:
-            current.pop(key, None)
-        elif isinstance(value, (bool, int, float, str)):
-            current[key] = value
-        else:
-            raise ValueError(f"ui_prefs.{key} 只接受标量")
-    if len(json.dumps(current, ensure_ascii=False)) > _UI_PREFS_MAX_JSON:
-        raise ValueError("ui_prefs 数据过大 (>16KB)")
-    save({"ui_prefs": current})
+    # 多项界面设置可同时写入，整个 blob 的读改写须与普通偏好保存共用锁。
+    with mutation():
+        current = get_ui_prefs()
+        for key, value in updates.items():
+            if key not in _UI_PREFS_KEYS:
+                continue
+            if key == "theme" and value not in ("light", "dark", None):
+                raise ValueError("ui_prefs.theme 仅接受 light / dark")
+            if key == "strategy_pool" and value is not None:
+                try:
+                    pool = json.loads(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("ui_prefs.strategy_pool 须为策略 ID 列表的 JSON 文本") from exc
+                if not isinstance(pool, list) or any(not isinstance(item, str) for item in pool):
+                    raise ValueError("ui_prefs.strategy_pool 须为策略 ID 列表的 JSON 文本")
+            if value is None:
+                current.pop(key, None)
+            elif isinstance(value, (bool, int, float, str)):
+                current[key] = value
+            else:
+                raise ValueError(f"ui_prefs.{key} 只接受标量")
+        if len(json.dumps(current, ensure_ascii=False)) > _UI_PREFS_MAX_JSON:
+            raise ValueError("ui_prefs 数据过大 (>16KB)")
+        save({"ui_prefs": current})
     return current

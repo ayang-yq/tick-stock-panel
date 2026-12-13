@@ -19,6 +19,8 @@ export function buildDefaultOverrides(detail: StrategyDetail): Record<string, an
     overlay_filter: detail.overlay_filter ?? [],
     stop_loss: detail.stop_loss,
     take_profit: detail.take_profit,
+    hold_limit_up: detail.hold_limit_up ?? false,
+    take_profit_mode: detail.take_profit_mode ?? 'intraday',
     trailing_stop: detail.trailing_stop,
     trailing_take_profit_activate: detail.trailing_take_profit_activate,
     trailing_take_profit_drawdown: detail.trailing_take_profit_drawdown,
@@ -26,4 +28,20 @@ export function buildDefaultOverrides(detail: StrategyDetail): Record<string, an
     score_max: null,
     max_hold_days: detail.max_hold_days,
   }
+}
+
+/** 「应用参数到策略」共享通道: 优化/检验产出的参数 → POST /strategies/config。
+ *  与策略回测页"应用到策略"同一持久化路径 (params 合并进 params_defaults,
+ *  策略页可查看/还原, 可逆)。 */
+export async function applyStrategyParams(
+  detail: StrategyDetail,
+  params: Record<string, any>,
+): Promise<void> {
+  const { api } = await import('./api')
+  const merged: Record<string, any> = { ...(detail.params_defaults ?? {}) }
+  detail.params.forEach(p => {
+    if (!(p.id in merged)) merged[p.id] = p.default
+  })
+  Object.assign(merged, params)
+  await api.strategySaveConfig(detail.id, { ...buildDefaultOverrides(detail), params: merged })
 }
