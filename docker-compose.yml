@@ -21,6 +21,10 @@ services:
       # 导致每次 up --build 重建容器都丢数据。environment 优先级高于 env_file,
       # 无论 .env 怎么写这里都以容器路径为准。
       - DATA_DIR=/app/data
+      # 运行期跳过 uv run 的依赖同步: 构建期已 uv sync --frozen 装好 .venv;
+      # 运行期重新解析会因国内镜像缺 tivelo-backtest 0.1.0a7 而 No solution
+      # (uv first-index-wins, 清华/阿里都未同步该 alpha 版)。
+      - UV_NO_SYNC=1
       # 将主机 Codex Desktop 的 loopback local-access 端点映射到 Docker host gateway。
       - CODEX_DOCKER_HOST=host.docker.internal
     volumes:
